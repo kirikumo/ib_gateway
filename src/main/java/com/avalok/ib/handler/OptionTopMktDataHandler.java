@@ -321,17 +321,6 @@ public class OptionTopMktDataHandler implements IOptHandler{
                     " ImpliedVol: " + impliedVol + " Delta: "+ delta + " OptPrice: " + optPrice +
                     " PvDividend: " + pvDividend + " Gamma: "+ gamma + " Vega: " + vega +
                     " Theta: " + theta + " UndPrice: "+ undPrice);
-        JSONObject j = new JSONObject();
-        j.put("impliedVol",impliedVol);
-        j.put("delta",delta);
-        j.put("optPrice",optPrice);
-        j.put("pvDividend",pvDividend);
-        j.put("gamma",gamma);
-        j.put("vega",vega);
-        j.put("theta",theta);
-        j.put("undPrice",undPrice);
-        j.put("updateTime", System.currentTimeMillis());
-        j.put("lastTickTime",lastTickTime);
         if (tickType == TickType.LAST_OPTION) {
             lastGamma = gamma;
             lastVega = vega;
@@ -344,10 +333,31 @@ public class OptionTopMktDataHandler implements IOptHandler{
             lastTheta = theta;
             lastDeltaDollars = delta * undPrice;
             isLive = false;
-        } else if (tickType == TickType.MODEL_OPTION || tickType == TickType.DELAYED_MODEL_OPTION) {
-            writeComputation(computationPrefixKey + ":Computation:Model", j);
-        } else if (tickType == TickType.BID_OPTION || tickType == TickType.ASK_OPTION
-                || tickType == TickType.DELAYED_BID_OPTION || tickType == TickType.DELAYED_ASK_OPTION) {
+        } else if (tickType == TickType.ASK_OPTION || tickType == TickType.DELAYED_ASK_OPTION) {
+            // EDecoder turns IB's not-yet-computed -1/-2 into Double.MAX_VALUE.
+            if (Double.compare(impliedVol, Double.MAX_VALUE) != 0
+                    && Double.compare(delta, Double.MAX_VALUE) != 0
+                    && Double.compare(optPrice, Double.MAX_VALUE) != 0
+                    && Double.compare(pvDividend, Double.MAX_VALUE) != 0
+                    && Double.compare(gamma, Double.MAX_VALUE) != 0
+                    && Double.compare(vega, Double.MAX_VALUE) != 0
+                    && Double.compare(theta, Double.MAX_VALUE) != 0
+                    && Double.compare(undPrice, Double.MAX_VALUE) != 0) {
+                JSONObject j = new JSONObject();
+                j.put("impliedVol",impliedVol);
+                j.put("delta",delta);
+                j.put("optPrice",optPrice);
+                j.put("pvDividend",pvDividend);
+                j.put("gamma",gamma);
+                j.put("vega",vega);
+                j.put("theta",theta);
+                j.put("undPrice",undPrice);
+                j.put("updateTime", System.currentTimeMillis());
+                j.put("live", tickType == TickType.ASK_OPTION);
+                writeComputation(computationPrefixKey + ":Computation:Ask", j);
+            }
+        } else if (tickType == TickType.BID_OPTION || tickType == TickType.DELAYED_BID_OPTION
+                || tickType == TickType.MODEL_OPTION || tickType == TickType.DELAYED_MODEL_OPTION) {
             // ignore
         } else {
             info(_contract.shownName() + " tickOptionComputation() tickType " + tickType +
