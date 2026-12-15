@@ -40,6 +40,7 @@ public class OptionTopMktDataHandler implements IOptHandler{
     protected boolean tickDataInited = true;
 	protected String cacheKey = "Unknown";
     private Integer nowMarketDataType = null;
+    private final long subscribedAtMs;
 
     private Consumer<Jedis> broadcastTopLambda;
     private Consumer<Jedis> broadcastTickLambda;
@@ -52,6 +53,7 @@ public class OptionTopMktDataHandler implements IOptHandler{
     public boolean isLive;
 
     public OptionTopMktDataHandler(IBContract contract, String gwName, boolean broadcastTop, boolean broadcastTick) {
+        subscribedAtMs = System.currentTimeMillis();
         _contract = contract;
         publishODBKChannel = "URANUS:"+contract.exchange()+":"+contract.pair()+":"+gwName+":full_odbk_channel";
         publishTickChannel = "URANUS:"+contract.exchange()+":"+contract.pair()+":"+gwName+":full_tick_channel";
@@ -167,6 +169,10 @@ public class OptionTopMktDataHandler implements IOptHandler{
     }
 
     public IBContract contract() { return _contract; }
+
+    public long subscribedAtMs() {
+        return subscribedAtMs;
+    }
 
     Double bidPrice, askPrice; // To determine last trade side
 

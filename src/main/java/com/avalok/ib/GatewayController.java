@@ -97,6 +97,8 @@ public class GatewayController extends BaseIBController {
 	private ConcurrentHashMap<Integer, String> _depthTaskByReqID = new ConcurrentHashMap<>();
 	private ConcurrentHashMap<String, Set<String>> _depthShareHost = new ConcurrentHashMap<>();
 	private final boolean isSmartDepth = false;
+	// Set after usopt 2103/2108, cleared on the next usopt 2104 before top is re-requested.
+	private boolean usoptDown = false;
 	private String CACHE_SUB_TOP_KEY = "IBGateway:SubTop:" + _name ;
 	private String CACHE_SUB_DEPTH_KEY = "IBGateway:SubDepth:" + _name ;
 	private static class ReqData {
@@ -471,6 +473,38 @@ public class GatewayController extends BaseIBController {
 			subscribeTopData(contract, 1.0);
 			String jobKey = contract.exchange() + ":" + contract.pair();
 			cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+		}
+	}
+
+	// Farm name is the suffix after the IB prefix. usopt.nj must not match usopt.
+	private static boolean isUsoptFarm(int errorCode, String errorMsg) {
+		if (errorMsg == null)
+			return false;
+		String marker;
+		if (errorCode == 2103)
+			marker = "broken:";
+		else if (errorCode == 2104)
+			marker = "OK:";
+		else if (errorCode == 2108)
+			marker = "demand.";
+		else
+			return false;
+		int at = errorMsg.indexOf(marker);
+		if (at < 0)
+			return false;
+		return "usopt".equals(errorMsg.substring(at + marker.length()).trim());
+	}
+
+	private void resubscribeOptionTopOpenedBefore(long eventTimeMs) {
+		info("Re-subscribe option top data opened before usopt OK");
+		OptionTopMktDataHandler[] opts = _optionTopTasks.values().toArray(new OptionTopMktDataHandler[0]);
+		for (OptionTopMktDataHandler h : opts) {
+			if (h.subscribedAtMs() > eventTimeMs)
+				continue;
+			IBContract contract = h.contract();
+			unsubscribeTopData(contract);
+			subscribeTopData(contract, 1.0);
+			cacheSubKey(CACHE_SUB_TOP_KEY, contract.exchange() + ":" + contract.pair(), "1");
 		}
 	}
 
@@ -1131,6 +1165,15 @@ public class GatewayController extends BaseIBController {
 		case 2103: // Market data farm connection is broken
 			log("Market data farm broken, re-subscribe market data only.");
 			restartMarketData();
+			if (isUsoptFarm(errorCode, errorMsg))
+				usoptDown = true;
+			break;
+		case 2104: // Market data farm connection is OK
+			super.message(id, errorTime, errorCode, errorMsg, advancedOrderRejectJson);
+			if (usoptDown && isUsoptFarm(errorCode, errorMsg)) {
+				usoptDown = false;
+				resubscribeOptionTopOpenedBefore(System.currentTimeMillis());
+			}
 			break;
 		case 2105: // HMDS data farm connection is broken
 			log("HMDS farm broken, re-subscribe market data only.");
@@ -1139,6 +1182,8 @@ public class GatewayController extends BaseIBController {
 		case 2108: // Market data farm connection is inactive but should be available upon demand
 			log("Market data farm inactive, re-subscribe market data only.");
 			restartMarketData();
+			if (isUsoptFarm(errorCode, errorMsg))
+				usoptDown = true;
 			break;
 		case 2157: // msg:Sec-def data farm connection is broken:secdefhk
 			break;
