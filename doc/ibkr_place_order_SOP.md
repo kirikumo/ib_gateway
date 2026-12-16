@@ -123,7 +123,7 @@ OMS 裡同一份 JSON 的 `i`、`client_oid`、`orderRef` 都應等於這個 oid
 | Hash | `URANUS:{exchange}:{account}:O:{pair}` | field = oid，value = 訂單 JSON 字串；另有 field `t` = 此 hash 最後更新毫秒 |
 | 推播 | `URANUS:{account}:O_channel` | 一張訂單的 JSON **字串**（不是再包一層） |
 | 推播 | `URANUS:ID:{account}:O_channel` | `{ "<oid>": "<訂單JSON字串>" }`（value 再 `JSON.parse` 一次） |
-| Flag | `URANUS:{exchange}:{account}:OMS` | 必須是 `1` 才算該交易所快取就緒 |
+| Flag | `URANUS:{exchange}:{account}:OMS` | `"1"` 表示該交易所 OMS 快取已標成運作中 |
 
 `{pair}`：
 
@@ -146,7 +146,9 @@ HGETALL URANUS:SEHK:DUQ453140:O:HKD-5
 
 `HEXISTS` 回 `1` 才算這張單已進 OMS。進 OMS 之前不要 CANCEL／EDIT（ACK 會是 `ibApiId=0`，等於沒送到 IB）。
 
-閘道斷線 teardown 會刪掉 `...:OMS`。沒有這個 key 或不是 `1`：**不要 PLACE／CANCEL／EDIT**。
+`URANUS:{exchange}:{account}:OMS` 為 `"1"` 表示這個行程已經處理過該交易所至少一筆 IB 回報，並把快取標成運作中。活單、當日完結、拒單、取消都算；TWS 手工單與其他 API client 也算。同一交易所只要任一帳戶有一筆回報，這次連線帳戶列表裡每個帳戶的 flag 都會寫成 `"1"`。某一筆 oid 是否完成，看該單的 `status` 與 `executed_qty`。
+
+已是 `"1"` 再 PLACE／CANCEL／EDIT。全新行程且該交易所還沒有任何回報時，key 不存在是正常的，第一筆可以直接 PLACE。乾淨斷線 teardown 會刪掉 `...:OMS`。程序沒跑到 teardown 就停掉時，舊的 `"1"` 最多再留約 32 天。
 
 ### 3.3 訂單 JSON（OMS 與 `O_channel` 同一份）
 
@@ -542,7 +544,7 @@ OMS 對不上、CANCEL 一直 `ibApiId=0` 時可發。無額外 `res`；之後�
 
 1. `SUBSCRIBE IBGateway:{gw}:ACK` 與 `URANUS:{account}:O_channel`（可再訂 `URANUS:ID:{account}:O_channel`）
 2. `GET IBGateway:{gw}:status` 為 `status:true`，且 `GET {gw}_CONNECTION` 有值
-3. `GET URANUS:{exchange}:{account}:OMS` 為 `1`
+3. `GET URANUS:{exchange}:{account}:OMS`。已是 `1` 再下單。全新行程且該交易所還沒有回報時 key 不存在，第一筆可以直接 `PLACE`
 4. （可選）`ACCOUNT_LIST` 確認帳戶；`FIND_CONTRACTS` 對齊 `conid`／價格檔／數量步進
 5. `PUBLISH ... PLACE_ORDER`，`orderRef` 用新的唯一 oid（`uranus_` 或 `api_` 開頭）
 6. ACK `reqId` 對得上且無 `err`；若有 `err` → 結束（沒掛上）
@@ -572,7 +574,7 @@ GET paper1_CONNECTION
 GET URANUS:SEHK:DUQ453140:OMS
 ```
 
-OMS 為 `1` 且 status 為 true 之後：
+status 為 true 之後即可 PLACE。OMS 已是 `1` 時照常下單；key 不存在、且這個行程還沒收到過該交易所的回報時，第一筆也可以直接 PLACE。
 
 ```
 PUBLISH IBGateway:paper1:CMD '{"id":1,"cmd":"PLACE_ORDER","iborder":{"contract":{"symbol":"5","secType":"STK","exchange":"SEHK","currency":"HKD"},"order":{"account":"DUQ453140","T":"buy","s":500,"p":100.5,"orderRef":"uranus_bot1_1710000000000","tif":"DAY","orderType":"LMT"}}}'
@@ -625,7 +627,8 @@ GET IBGateway:DUQ453140:balance
 - 用訂單 JSON 的 `t` 當時間
 - `executed_qty == 0` 卻把 `avg_price` 當成交價
 - 看到 161 卻當成已取消
-- OMS flag 還不是 `1` 就 PLACE／CANCEL／EDIT
+- 該交易所已經有過回報，OMS flag 卻還不是 `1` 就 PLACE／CANCEL／EDIT
+- 用 `URANUS:{exchange}:{account}:OMS` 判斷某一筆 oid 是否完成
 - 對完結狀態再 CANCEL／EDIT（會 `ibApiId=0`）
 - 假設 hash field 是逐筆成交的 oid（`TradeReport` 的 field 是 IB `tradeKey`）
 - 對 SMART 單用 `URANUS:SMART:...` 去 HEXISTS（實際多半寫在 `primaryExch`）

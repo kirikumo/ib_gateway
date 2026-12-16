@@ -233,6 +233,11 @@ public class IBOrder {
 			err("setStatus() permId not coinsistent " + _permId + "," + order.permId());
 		if (order.totalQuantity().longValue() != _filled.longValue() + _remaining.longValue())
 			err("setStatus() size not coinsistent (" + _filled + "+" + _remaining + "), "+ order.totalQuantity().toString());
+		// A later working status replaces a gateway reject or cancel. Terminal statuses keep the label.
+		if (_status != null && _status.isActive()) {
+			extStatus = null;
+			extMsg = null;
+		}
 		orderState.status(_status);
 		if (Math.abs(remaining) < Math.abs(_remaining.longValue()))
 			remaining = (double) _remaining.longValue();

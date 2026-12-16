@@ -83,6 +83,57 @@ public class RmOrderFeedTest {
 	}
 
 	@Test
+	public void workingStatusReopensRejected() {
+		MemoryRmStore store = new MemoryRmStore();
+		RmOrderFeed feed = new RmOrderFeed(store, () -> 1000L);
+		Order order = order(40, "uranus_reopen", "LMT");
+		order.totalQuantity(Decimal.get(1));
+		order.lmtPrice(447.27);
+		feed.onLive(stk(), order, "Rejected", Decimal.ZERO, Decimal.get(1), 0d);
+		feed.onLive(stk(), order, "Submitted", Decimal.INVALID, Decimal.INVALID, 0d);
+
+		Map<String, Object> open = RmJson.parse(store.peek(RmKeys.open("DU1"), "uranus_reopen"));
+		Assert.assertEquals("new", open.get("status"));
+		Assert.assertTrue(num(open.get("remainedQty")).signum() > 0);
+		Assert.assertEquals(447.27, num(open.get("price")).doubleValue(), 0.0000001);
+		List<Map<String, Object>> pubs = publishes(store);
+		Assert.assertEquals("rejected", pubs.get(0).get("status"));
+		Assert.assertTrue(lng(pubs.get(1).get("updateTimeMs")) > lng(pubs.get(0).get("updateTimeMs")));
+
+		assertStaysClosed("Inactive", Decimal.ZERO, Decimal.get(1));
+		assertStaysClosed("Unknown", Decimal.ZERO, Decimal.get(1));
+		assertStaysClosed("ApiPending", Decimal.ZERO, Decimal.get(1));
+		assertStaysClosed("PreCancelled", Decimal.ZERO, Decimal.get(1));
+		assertStaysClosed("Submitted", Decimal.get(1), Decimal.ZERO);
+
+		MemoryRmStore filled = new MemoryRmStore();
+		RmOrderFeed filledFeed = new RmOrderFeed(filled, () -> 1000L);
+		Order filledOrder = order(41, "uranus_filled_late", "LMT");
+		filledOrder.totalQuantity(Decimal.get(1));
+		filledFeed.onLive(stk(), filledOrder, "Filled", Decimal.get(1), Decimal.ZERO, 12d);
+		filledFeed.onLive(stk(), filledOrder, "Submitted", Decimal.ZERO, Decimal.get(1), 0d);
+		Assert.assertNull(filled.peek(RmKeys.open("DU1"), "uranus_filled_late"));
+
+		MemoryRmStore cancel = new MemoryRmStore();
+		RmOrderFeed cancelFeed = new RmOrderFeed(cancel, () -> 1000L);
+		Order cancelOrder = order(42, "uranus_cancel_late", "LMT");
+		cancelOrder.totalQuantity(Decimal.get(1));
+		cancelFeed.onLive(stk(), cancelOrder, "Cancelled", Decimal.ZERO, Decimal.get(1), 0d);
+		cancelFeed.onLive(stk(), cancelOrder, "Submitted", Decimal.ZERO, Decimal.get(1), 0d);
+		Assert.assertNull(cancel.peek(RmKeys.open("DU1"), "uranus_cancel_late"));
+
+		MemoryRmStore pending = new MemoryRmStore();
+		RmOrderFeed pendingFeed = new RmOrderFeed(pending, () -> 1000L);
+		Order pendingOrder = order(43, "uranus_pending_cancel", "LMT");
+		pendingOrder.totalQuantity(Decimal.get(1));
+		pendingFeed.onLive(stk(), pendingOrder, "Rejected", Decimal.ZERO, Decimal.get(1), 0d);
+		pendingFeed.onLive(stk(), pendingOrder, "PendingCancel", Decimal.ZERO, Decimal.get(1), 0d);
+		Map<String, Object> cancelling = RmJson.parse(pending.peek(RmKeys.open("DU1"), "uranus_pending_cancel"));
+		Assert.assertEquals("cancelling", cancelling.get("status"));
+		Assert.assertTrue(num(cancelling.get("remainedQty")).signum() > 0);
+	}
+
+	@Test
 	public void permIdZeroWritesNothing() {
 		MemoryRmStore store = new MemoryRmStore();
 		RmOrderFeed feed = new RmOrderFeed(store, () -> 1000L);
@@ -261,6 +312,16 @@ public class RmOrderFeedTest {
 		String handler = Files.readString(Path.of("src/main/java/com/avalok/ib/handler/AllOrderHandler.java"));
 		Assert.assertTrue(handler.contains("if (!_omsInit) initOMS();"));
 		Assert.assertTrue(handler.contains("_deadOrderInit) initOMS();"));
+	}
+
+	private static void assertStaysClosed(String next, Decimal filledQty, Decimal remaining) {
+		MemoryRmStore store = new MemoryRmStore();
+		RmOrderFeed feed = new RmOrderFeed(store, () -> 1000L);
+		Order order = order(44, "uranus_stay", "LMT");
+		order.totalQuantity(Decimal.get(1));
+		feed.onLive(stk(), order, "Rejected", Decimal.ZERO, Decimal.get(1), 0d);
+		feed.onLive(stk(), order, next, filledQty, remaining, 0d);
+		Assert.assertNull(store.peek(RmKeys.open("DU1"), "uranus_stay"));
 	}
 
 	private static void assertTerminal(String ibStatus, String rmStatus, Decimal filled, Decimal remaining) {

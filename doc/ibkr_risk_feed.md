@@ -55,6 +55,8 @@
 
 `Inactive` 與 `Unknown` 留在 `open`。`PreCancelled` 仍可能成交，不寫成 `cancelled`。`WarnState` 不寫成 `cancelled` 或 `rejected`。
 
+上一筆 `rejected` 之後，四個仍在掛狀態且剩餘大於 0 會寫回 `open`。這四個是 `PreSubmitted`、`PendingSubmit`、`Submitted`、`PendingCancel`。前三個寫 `new`，`PendingCancel` 寫 `cancelling`。`remainedQty` 用這次的剩餘，不改成 0。`price` 用這次的限價。`updateTimeMs` 仍須大於上一筆。`Inactive` 與 `Unknown` 不寫回，`ApiPending` 與 `PreCancelled` 也不寫回。`filled` 與 `cancelled` 不重新進 `open`。這次回報本身是終態，或剩餘為 0，也不寫回。error 201 當下的那一筆 `rejected` 仍先刪除並推送。
+
 重連後，未完成單與當日完結單都到齊，再處理仍留在 `open`、但新的未完成單快照裡已經沒有的 `orderRef`：
 
 | 對得上什麼 | 推什麼 |

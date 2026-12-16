@@ -154,7 +154,8 @@ public final class RmOrderFeed {
 				live.filled, live.remaining, live.avg, live.zeroAvgWhenNoFill,
 				live.commission, live.commissionCurrency, detailByConId);
 		if (doc == null) return;
-		if (live.leftOpen && live.rmStatus != null) {
+		// A working status with size left undoes a gateway reject. Filled and cancelled stay terminal.
+		if (live.leftOpen && live.rmStatus != null && !reopenAfterReject(live, doc)) {
 			doc.put("status", live.rmStatus);
 			if ("removed".equals(live.rmStatus)) {
 				if (live.keptRemained != null) doc.put("remainedQty", live.keptRemained);
@@ -242,6 +243,19 @@ public final class RmOrderFeed {
 			live.keptRemained = doc.get("remainedQty");
 			live.lastBody = null;
 		}
+	}
+
+	private static boolean reopenAfterReject(Live live, Map<String, Object> doc) {
+		if (!"rejected".equals(live.rmStatus) || !restoresReject(live.ibStatus)) return false;
+		Object remained = doc.get("remainedQty");
+		return remained instanceof BigDecimal && ((BigDecimal) remained).signum() > 0;
+	}
+
+	private static boolean restoresReject(String ibStatus) {
+		return "PreSubmitted".equals(ibStatus)
+				|| "PendingSubmit".equals(ibStatus)
+				|| "Submitted".equals(ibStatus)
+				|| "PendingCancel".equals(ibStatus);
 	}
 
 	private static String reconcileStatus(Completed done, Exec exec) {
