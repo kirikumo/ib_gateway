@@ -61,6 +61,12 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
 		_twsName = ibController.name();
 	}
 
+	/** Test only. Production uses {@link #AllOrderHandler(GatewayController)}. */
+	AllOrderHandler() {
+		_ibController = null;
+		_twsName = null;
+	}
+
 	public void setRmOrderFeed(RmOrderFeed feed) {
 		rmFeed = feed;
 		if (feed != null) feed.setAccounts(() -> _ibController.accountList());
@@ -207,12 +213,7 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
         j.put("cumQty", execution.cumQty().longValue());
         j.put("avgPrice", execution.avgPrice());
 
-        IBOrder execOrder = findExecOrder(execution);
-        String published = execOrder == null ? null : execOrder.orderRef();
-        if (published != null)
-            j.put("orderRef", published);
-        else
-            j.put("orderRef", execution.orderRef());
+        j.put("orderRef", resolveExecutionOrderRef(execution));
         j.put("evRule", execution.evRule());
         j.put("evMultiplier", execution.evMultiplier());
         j.put("modelCode", execution.modelCode());
@@ -290,6 +291,12 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
 		}
 		persistTrade(tradeKey, j);
     }
+
+	public String resolveExecutionOrderRef(Execution execution) {
+		IBOrder execOrder = findExecOrder(execution);
+		String published = execOrder == null ? null : execOrder.orderRef();
+		return published != null ? published : execution.orderRef();
+	}
 
 	private IBOrder findExecOrder(Execution execution) {
 		if (execution.permId() == 0) return null;

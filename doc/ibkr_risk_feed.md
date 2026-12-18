@@ -57,13 +57,14 @@
 
 上一筆 `rejected` 之後，四個仍在掛狀態且剩餘大於 0 會寫回 `open`。這四個是 `PreSubmitted`、`PendingSubmit`、`Submitted`、`PendingCancel`。前三個寫 `new`，`PendingCancel` 寫 `cancelling`。`remainedQty` 用這次的剩餘，不改成 0。`price` 用這次的限價。`updateTimeMs` 仍須大於上一筆。`Inactive` 與 `Unknown` 不寫回，`ApiPending` 與 `PreCancelled` 也不寫回。`filled` 與 `cancelled` 不重新進 `open`。這次回報本身是終態，或剩餘為 0，也不寫回。error 201 當下的那一筆 `rejected` 仍先刪除並推送。
 
-重連後，未完成單與當日完結單都到齊，再處理仍留在 `open`、但新的未完成單快照裡已經沒有的 `orderRef`：
+重連後，未完成單、當日完結單與這次當日成交回報都結束，再處理仍留在 `open`、但新的未完成單快照裡已經沒有的 `orderRef`：
 
 | 對得上什麼 | 推什麼 |
 |---|---|
 | 當日完結單，狀態是 `Filled` | `filled`。`filledQty` 用完結單上的成交量；沒有就用當日成交回報的累計量；再沒有就沿用刪除前的 `filledQty`。`avgPrice` 用成交回報的均價；沒有就寫 `null`，不寫 `0`。`remainedQty` 為 `0` |
 | 當日完結單，狀態是 `Cancelled` 或 `ApiCancelled` | `cancelled`。包含零成交撤銷。`remainedQty` 為 `0`。`qty` 與 `filledQty` 沿用刪除前那筆；完結單有給成交量就用完結單的 |
 | 當日完結單，狀態是 `Rejected` | `rejected`。`remainedQty` 為 `0`。`qty` 與 `filledQty` 沿用刪除前那筆；完結單有給成交量就用完結單的 |
+| 對不上完結單，但對得上當日成交回報 | `filled`。`filledQty` 用當日成交回報的累計量；沒有就沿用刪除前的 `filledQty`。`avgPrice` 用成交回報的均價；沒有就寫 `null`，不寫 `0`。`remainedQty` 為 `0` |
 | 對不上完結單，也對不上當日成交回報 | `removed`。帶上刪除前最後一次的 `qty`、`filledQty`、`price`、`side`、`currency`、`orderType`、`secType`、`pair`、`exchange`、`multiplier`。當時是 `null` 就仍是 `null` |
 
 `updateTimeMs` 大於該 `orderRef` 的上一筆。`removed` 只在這次重連對帳出現。完結單只涵蓋當日，且包含已成交、已拒絕、使用者撤銷（含零成交撤銷）。`apiOnly` 用 `false`，以便包含 TWS 送出的單。成交回報只涵蓋當日午夜之後。跨日斷線，或當日完結單與當日成交回報都對不上時，推 `removed`。`removed` 的 `filledQty` 是斷線前最後看到的量。
@@ -129,7 +130,7 @@
 | `TRAIL LIMIT` | `null`。不把 `lmtPrice`、`lmtPriceOffset`、`auxPrice`、`trailStopPrice` 寫進 `price` |
 | `STP` | 觸發價 |
 | `STP LMT` | 限價 `lmtPrice`。沒有限價則 `null` |
-| `LOC` 等帶限價的其他類型 | 限價。沒有限價則 `null` |
+| `LOC` | 限價 `lmtPrice`。沒有限價則 `null` |
 | 其餘沒有對應價格規則的類型 | `null` |
 | `BAG` | 有整組淨限價就寫淨限價，可以是負數。沒有才 `null` |
 
@@ -179,7 +180,7 @@
 
 ## 餘額（慢速快照）
 
-IB 同時只維持一個帳戶的帳戶更新訂閱。再訂另一個帳戶時，前一個被取消。每次開始訂閱會先收到全量，以 `accountDownloadEnd` 結束；只有收完才寫餘額和摘要。初始回呼之後，部位變化會再推，帳戶數值有變動時最多每 3 分鐘一次，頻率不能調。多個帳戶要輪流拿完整影像時，先停止上一個訂閱，再開始下一個，並各自等到 `accountDownloadEnd`。間隔是這件事花的時間，不是固定的 30 秒或 `N × 3` 秒。要在 3 分鐘以內再拿一份全量，先停止訂閱再重新開始，並等到 `accountDownloadEnd`。這一輪沒有 `accountDownloadEnd`，或出現 `AccountReady=false`，餘額與摘要都保持上一份，`updateTimeMs` 不動。成交後的現金與張數要等到該帳戶下一份完整快照才進這份 JSON。`updateTimeMs` 是寫出這份完整快照的時間。時間戳沒動，數字就是舊的。
+IB 同時只維持一個帳戶的帳戶更新訂閱。再訂另一個帳戶時，前一個被取消。每次開始訂閱會先收到全量，以 `accountDownloadEnd` 結束；只有收完才寫餘額和摘要。初始回呼之後，部位變化會再推，帳戶數值有變動時最多每 3 分鐘一次，頻率不能調。多個帳戶要輪流拿完整影像時，先停止上一個訂閱，再開始下一個，並各自等到 `accountDownloadEnd`。間隔是這件事花的時間，不是固定的 30 秒或 `N × 3` 秒。要在 3 分鐘以內再拿一份全量，先停止訂閱再重新開始，並等到 `accountDownloadEnd`。這一輪沒有 `accountDownloadEnd`、出現 `AccountReady=false`，或缺少無 `-S`／`-C` 後綴的 `NetLiquidation` 列，餘額與摘要都保持上一份，`updateTimeMs` 不動。成交後的現金與張數要等到該帳戶下一份完整快照才進這份 JSON。`updateTimeMs` 是寫出這份完整快照的時間。時間戳沒動，數字就是舊的。
 
 ```json
 {
@@ -225,7 +226,7 @@ IB 同時只維持一個帳戶的帳戶更新訂閱。再訂另一個帳戶時�
 
 ## 摘要（慢速快照）
 
-與餘額同一輪寫入。這一輪沒有 `accountDownloadEnd`，或出現 `AccountReady=false`，摘要與餘額一起保持上一份。不走另一次帳戶摘要。
+與餘額同一輪寫入。這一輪沒有 `accountDownloadEnd`、出現 `AccountReady=false`，或缺少無 `-S`／`-C` 後綴的 `NetLiquidation` 列，摘要與餘額一起保持上一份。不走另一次帳戶摘要。
 
 ```json
 {

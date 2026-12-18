@@ -83,7 +83,7 @@
 
 風控對帳 MUST 等未完成單結束、當日完結單結束，以及這次成交回報結束，才處理殘留的 `open` field。手動 `REQ_EXECUTIONS` MUST NOT 觸發這次對帳。
 
-已在快取或正在處理的訂單，成交 MUST 用該訂單的對外鍵。衍生子單的對外鍵是 `${parentOrderRef}@${childPermId}`。系統還沒有該訂單時，成交 MUST 使用成交訊息上的 `orderRef`。系統 MUST NOT 把這筆成交掛起，也 MUST NOT 為它另造鍵。
+無論是重連後的自動成交回報或手動 `REQ_EXECUTIONS`，已在快取或正在處理的訂單，成交 MUST 用該訂單的對外鍵。衍生子單的對外鍵是 `${parentOrderRef}@${childPermId}`。系統還沒有該訂單時，成交 MUST 使用成交訊息上的 `orderRef`。系統 MUST NOT 把這筆成交掛起，也 MUST NOT 為它另造鍵。
 
 #### Scenario: 兩個訂單快照都結束才要成交
 - **WHEN** 未完成單與當日完結單都已結束
@@ -104,6 +104,11 @@
 #### Scenario: 訂單已在快取
 - **WHEN** 一筆成交到達，且該 `permId` 的衍生子單已在快取或正在處理
 - **THEN** 成交 MUST 以 `${parentOrderRef}@${childPermId}` 寫出
+
+#### Scenario: 手動 REQ_EXECUTIONS 套用子單對外鍵且不觸發對帳
+- **WHEN** 下游送出手動 `REQ_EXECUTIONS`，且回傳的成交對應的衍生子單已在訂單快取或正在處理中
+- **THEN** 寫入 `TradeReport:{account}` 的成交 JSON 的 `orderRef` MUST 為 `${parentOrderRef}@${childPermId}`
+- **AND** 這次手動請求結束時 MUST NOT 觸發風控重連對帳
 
 #### Scenario: 即時成交先於子單
 - **WHEN** 連線期間一筆成交先於該子單的 `openOrder` 到達

@@ -110,7 +110,7 @@ GET IBGateway:paper1:AliveOid
 你在 `PLACE_ORDER` 填的 `iborder.order.orderRef` 就是之後所有動作的 **oid**。
 
 - **必須** `uranus_` 或 `api_` 開頭，否則 PLACE 當下失敗（ACK 帶 `err`：`Abort placing order without OMS client_oid`）
-- 必須全域唯一，建議 `uranus_{bot}_{毫秒時間}`
+- 必須全域唯一，建議 `uranus_{bot}_{毫秒時間}`，且**不要含 `@`**（券商派生的子單會以 `母單orderRef@子單permId` 當對外鍵，詳見 [scale_trader_downstream.md](scale_trader_downstream.md)）
 - `CANCEL_ORDER` / `EDIT_ORDER` 的 `omsId` **必須與 `orderRef` 完全相同**
 - 空的或不合前綴的 `orderRef`，閘道對不到單，CANCEL／EDIT 永遠 `ibApiId=0`
 
@@ -132,7 +132,7 @@ OMS 裡同一份 JSON 的 `i`、`client_oid`、`orderRef` 都應等於這個 oid
 | 股票 | `HKD-5`、`USD-AAPL` | `URANUS:SEHK:{account}:O:HKD-5` |
 | 期貨（乘數 1） | `USD-ES@202603` | `URANUS:CME:{account}:O:USD-ES@202603` |
 | 期貨（有乘數） | `USD-BRR@20210625@5` | `URANUS:CMECRYPTO:{account}:O:USD-BRR@20210625@5` |
-| 期權 | `{ccy}-{sym}@{expiry}@{mul}Call{strike}@{conid}` | 聽 `O_channel` 較穩 |
+| 期權 | `{ccy}-{sym}@{expiry}@{mul}{C\|P}{strike}@{conid}` | 聽 `O_channel` 較穩（下單 `contract.right` 仍填 `Call`／`Put`，`pair` 裡為 `C`／`P`） |
 
 `exchange=SMART` 時，閘道用合約的 `primaryExch` 當 hash 的交易所那段（沒有 primary 才會寫成 `SMART`）。不知道交易所／pair 時：聽 `URANUS:{account}:O_channel`，用 `client_oid` 對。
 
@@ -194,6 +194,8 @@ HGETALL URANUS:SEHK:DUQ453140:O:HKD-5
 | `extMsg` | 取消／拒絕原因 |
 | `commission` | 可能是 `0`（IB 還沒回手續費） |
 
+券商衍生子單會另帶 `parentId`（數字，非 0 才有）與 `parentPermId`（字串，非 0 才有）；有設定 ScaleTrader 參數的訂單會把已生效的 `scale*` 欄位一併寫入同一份 JSON，詳見 [scale_trader_downstream.md](scale_trader_downstream.md)。
+
 看到這份 JSON，且 `status` 不是空的，才算「單已進入系統」，這時才能 CANCEL／EDIT。
 
 ### 3.4 `status`
@@ -204,7 +206,7 @@ HGETALL URANUS:SEHK:DUQ453140:O:HKD-5
 |---|---|
 | `Filled` | 全部成交 |
 | `Cancelled` | 已取消。請再看 `executed_qty` 是否 > 0 |
-| `Rejected` | 沒掛上 |
+| `Rejected` | 沒掛上，或改單遭 error 201 拒絕（見下方改單拒絕恢復說明） |
 | `ApiCancelled` | API 取消 |
 
 還在場上（繼續等或再撤）：
@@ -217,6 +219,8 @@ HGETALL URANUS:SEHK:DUQ453140:O:HKD-5
 | `Unknown` / 其他 | 當還在場上 |
 
 **部分成交後取消**：終態多半是 `Cancelled`，`executed_qty` 為已成交、`remained_qty` 為被取消的量。
+
+**改單遭 201 拒絕但原單仍在掛**：`EDIT_ORDER` 遇到 IB error 201 時，閘道會先寫一筆 `status=Rejected`（帶 `extMsg`，並移出 `AliveOid`）；若原單仍在場上，之後收到 IB 的 `PreSubmitted`／`PendingSubmit`／`Submitted`／`PendingCancel` 時，OMS 會改寫為該工作狀態、清掉 `extMsg`，並將該 oid 加回 `AliveOid`。新單被 201 拒絕且沒有後續工作狀態時，維持 `Rejected`。
 
 建議超時（例如 10–30 秒）仍未完結就報錯，**不要假設已掛上或已取消**。
 
@@ -283,6 +287,8 @@ HGETALL URANUS:SEHK:DUQ453140:O:HKD-5
 | `algo` | 否 | 如 `Adaptive` |
 | `algoParams` | 否 | `[{"tag":"...","value":"..."}]` |
 | `i` | 改單才用 | IB permId，一般下新單不要帶 |
+
+下 ScaleTrader 訂單時，`iborder.order` 另支援 11 個與 IB 同名的 `scale*` 欄位，詳見 [scale_trader_downstream.md](scale_trader_downstream.md)。
 
 ### 4.2 怎樣算下單成功
 
@@ -357,7 +363,7 @@ ACK 怎麼解讀：
 
 ## 6. `EDIT_ORDER`
 
-可改**限價**與／或**數量**。可只帶其中一個。
+可改**限價**與／或**數量**（亦可修改 ScaleTrader 參數，詳見 [scale_trader_downstream.md](scale_trader_downstream.md)）。可只帶其中一個。
 
 ```json
 {
@@ -376,12 +382,13 @@ ACK 怎麼解讀：
 | `omsId` | 是 | = `orderRef` |
 | `changeInfo.p` | 擇一 | 新限價 |
 | `changeInfo.s` | 擇一 | 新數量 |
+| `changeInfo.scale*` | 可選 | 11 個 ScaleTrader 參數，詳見 [scale_trader_downstream.md](scale_trader_downstream.md) |
 
 與 CANCEL 相同：必須先在 OMS；`ibApiId==0` 表示沒送到 IB（找不到單、`orderId` 還是 0、或狀態不是 active）。active 是指 `PreSubmitted`／`PendingSubmit`／`Submitted`／`PendingCancel`。
 
 非 `uranus_`／`api_` 開頭的單無法改（內部會再走一次 PLACE 的 oid 檢查）。
 
-改完後盯 OMS 的 `p`／`ttl_qty`。
+改完後盯 OMS 的 `p`／`ttl_qty`。若改單被 IB 以 error 201 拒絕但原單仍在場上，OMS 會先寫出一次 `Rejected`，待 IB 後續回報仍在掛的狀態（如 `Submitted`）時自動清掉 `Rejected` 與 `extMsg` 並恢復原單狀態。
 
 ---
 
@@ -394,7 +401,7 @@ ACK 怎麼解讀：
 | 全部成交 | `Filled`，`executed_qty == ttl_qty` |
 | 完全沒成交就取消 | `Cancelled` 且 `executed_qty == 0` |
 | 部分成交後取消 | `Cancelled` 且 `executed_qty > 0` |
-| 被拒 | `Rejected`，原因在 `extMsg` |
+| 被拒 | `Rejected`，原因在 `extMsg`（若為改單被 201 拒且原單仍在掛，會被後續工作狀態覆蓋，見 §3.4） |
 
 ---
 
@@ -459,7 +466,7 @@ ACK 後再 `HGETALL TradeReport:{account}`。
 GET IBGateway:DUQ453140:balance
 ```
 
-帳戶摘要（需先發 `FIND_ACCOUNT_SUMMARY`）：
+帳戶摘要（連線後閘道自動訂閱並隨欄位更新刷新；尚未訂閱時也可手動發 `FIND_ACCOUNT_SUMMARY`）：
 
 ```
 GET IBGateway:Summary:DUQ453140
@@ -494,7 +501,7 @@ ACK 的 `res` 是 **JSON 字串**（再 parse 一次才是陣列），例如 `"[
 }
 ```
 
-結果**不在 ACK**，而在 Redis（TTL 約 32 天；第一次可能要等一兩秒）：
+結果**不在 ACK**，而在 Redis（TTL 約 32 天；第一次可能要等一兩秒）。若該合約在 24 小時內已查過並命中閘道記憶體快取，ACK 的 `ibApiId` 會是 `0`（不重查 IB），直接讀下方 Redis key 即可：
 
 ```
 GET IBGateway:Contract:SEHK:STK:HKD-5
@@ -624,6 +631,7 @@ GET IBGateway:DUQ453140:balance
 - PLACE 的 ack 一到就 CANCEL（這時常常 `ibApiId=0`，等於沒取消）
 - `orderRef`／`omsId` 不用 `uranus_`／`api_` 開頭
 - 重複使用 `orderRef`
+- `orderRef` 含 `@`（會與衍生子單鍵格式衝突）
 - 用訂單 JSON 的 `t` 當時間
 - `executed_qty == 0` 卻把 `avg_price` 當成交價
 - 看到 161 卻當成已取消
@@ -641,13 +649,13 @@ GET IBGateway:DUQ453140:balance
 |---|---|---|
 | `PLACE_ORDER` | `iborder.contract`、`iborder.order`（含 `orderRef`） | ACK（無 `err`）+ 之後 OMS／`O_channel` |
 | `CANCEL_ORDER` | `omsId`（= `orderRef`） | ACK；終態在 OMS |
-| `EDIT_ORDER` | `omsId`、`changeInfo`（`p` 改價、`s` 改量） | ACK；OMS `p`／`ttl_qty` |
+| `EDIT_ORDER` | `omsId`、`changeInfo`（`p` 改價、`s` 改量，或 `scale*` 欄位） | ACK；OMS `p`／`ttl_qty` |
 | `CANCEL_ALL` | 無 | ACK；各單終態在 OMS |
 | `ACCOUNT_LIST` | 無 | ACK `res`（JSON 字串陣列） |
 | `FIND_CONTRACTS` | `contract` | `IBGateway:Contract:{exchange}:{secType}:{pair}` |
 | `FIND_CONTRACTS_TO_REDIS` | `contract` | `IBGateway:ReqIdContract:{id}`（TTL 300 秒） |
 | `REQ_EXECUTIONS` | 無 | `TradeReport:{account}` |
 | `REFRESH_TODAY_ORDERS` | 無 | 之後再讀 OMS |
-| `FIND_ACCOUNT_SUMMARY` | 無 | `IBGateway:Summary:{account}` |
+| `FIND_ACCOUNT_SUMMARY` | 無 | `IBGateway:Summary:{account}`（連線後已自動訂閱；已訂閱時略過重送並回 ACK） |
 
 主路徑是 `PLACE_ORDER` 與 `CANCEL_ORDER`；改價／改量用 `EDIT_ORDER`；成交對帳用 OMS 即時欄位，必要時再讀 `TradeReport`。

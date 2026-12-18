@@ -1058,7 +1058,7 @@ public class GatewayController extends BaseIBController {
 					response = JSON.toJSONString(pickContract.toJSON());
 					break;
 				case "REQ_EXECUTIONS":
-					_apiController.reqExecutions(new ExecutionFilter(), new TradeReportHandler());
+					_apiController.reqExecutions(new ExecutionFilter(), new TradeReportHandler(orderCacheHandler::resolveExecutionOrderRef));
 					break;
 				case "LOG_CONNECTION":
 					log("_apiConnected: " + _apiConnected + " _twsConnected: " + _twsConnected);
