@@ -5,6 +5,10 @@ import static com.bitex.util.DebugUtil.info;
 import static com.bitex.util.DebugUtil.log;
 import static com.bitex.util.DebugUtil.warn;
 
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import com.alibaba.fastjson.JSON;
@@ -23,6 +27,23 @@ import redis.clients.jedis.Jedis;
  * Reuse the broadcast and internal cache structure from DeepMktDataHandler
  */
 public class TopMktDataHandler implements ITopMktDataHandler{
+	public enum MarketRegion {
+		US,
+		CA,
+		HK_APAC,
+		JP,
+		AU,
+		EU,
+		UNKNOWN
+	}
+
+	static final long TOP_COALESCE_MS = 5L;
+	static final ScheduledExecutorService TOP_FLUSH_EXECUTOR = Executors.newSingleThreadScheduledExecutor(r -> {
+		Thread t = new Thread(r, "MktDataTopFlush");
+		t.setDaemon(true);
+		return t;
+	});
+
 	protected boolean _debug = false;
 	public final int max_depth = 1;
 	protected IBContract _contract;
@@ -47,11 +68,26 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 	protected boolean tickDataInited = true;
 	protected String cacheKey = "Unknown";
 	private Integer nowMarketDataType = null;
+	private final long subscribedAtMs;
+	private final MarketRegion marketRegion;
+	private final Object topLock = new Object();
+	private final boolean broadcastTopEnabled;
+	private boolean bidDirty = false;
+	private boolean askDirty = false;
+	private boolean closed = false;
+	private long flushGen = 0L;
+	private ScheduledFuture<?> pendingFlush = null;
 
-	private Consumer<Jedis> broadcastTopLambda;
 	private Consumer<Jedis> broadcastTickLambda;
 	private Consumer<Jedis> cacheTickLambda;
 	public TopMktDataHandler(IBContract contract, String gwName, double sizeMultiplier, boolean broadcastTop, boolean broadcastTick) {
+		this(contract, gwName, sizeMultiplier, broadcastTop, broadcastTick, MarketRegion.UNKNOWN);
+	}
+
+	public TopMktDataHandler(IBContract contract, String gwName, double sizeMultiplier, boolean broadcastTop, boolean broadcastTick, MarketRegion marketRegion) {
+		subscribedAtMs = System.currentTimeMillis();
+		this.marketRegion = marketRegion == null ? MarketRegion.UNKNOWN : marketRegion;
+		broadcastTopEnabled = broadcastTop;
 		_contract = contract;
 		publishODBKChannel = "URANUS:"+contract.exchange()+":"+contract.pair()+":"+gwName+":full_odbk_channel";
 		publishTickChannel = "URANUS:"+contract.exchange()+":"+contract.pair()+":"+gwName+":full_tick_channel";
@@ -109,25 +145,6 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 		topDataSnapshot.add(topAsks);
 		topDataSnapshot.add(0); // Timestamp
 		topDataSnapshot.add(null); // data delay ms
-		// Pre-build broadcast lambda.
-		if (broadcastTop) {
-			broadcastTopLambda = new Consumer<Jedis> () {
-				@Override
-				public void accept(Jedis t) {
-					topDataSnapshot.set(2, System.currentTimeMillis());
-					topDataSnapshot.set(3, delayMs);
-					// Dont do this when same depth handler is working.
-					Long depthT = DeepMktDataHandler.CHANNEL_TIME.get(publishODBKChannel);
-					if (depthT == null || depthT < System.currentTimeMillis() - 1000) {
-						if (_debug)
-							warn("Publish to " + publishODBKChannel);
-						t.publish(publishODBKChannel, JSON.toJSONString(topDataSnapshot));
-					} else if (_debug)
-						warn("Dont publish to " + publishODBKChannel);
-					// Redis.xadd(streamODBKChannel, topDataSnapshot);
-				}
-			};
-		}
 
 		// Pre-build tick data.
 		newTicks.add(new JSONObject());
@@ -164,6 +181,14 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 
 	public IBContract contract() { return _contract; }
 
+	public long subscribedAtMs() {
+		return subscribedAtMs;
+	}
+
+	public MarketRegion marketRegion() {
+		return marketRegion;
+	}
+
 	Double bidPrice, askPrice; // To determine last trade side
 	@Override
 	public void tickPrice(TickType tickType, double price, TickAttrib attribs) {
@@ -171,11 +196,15 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 			info(_contract.shownName() + " tickPrice() tickType " + tickType + " price " + price + " attribs " + attribs);
 		// Do not switch on the enum. javac's synthetic $SwitchMap class kills the IB inbound thread if the class file is missing.
 		if (tickType == TickType.BID || tickType == TickType.DELAYED_BID) {
-			bidPrice = price;
-			topBids[0].put("p", price);
+			synchronized (topLock) {
+				bidPrice = price;
+				topBids[0].put("p", price);
+			}
 		} else if (tickType == TickType.ASK || tickType == TickType.DELAYED_ASK) {
-			askPrice = price;
-			topAsks[0].put("p", price);
+			synchronized (topLock) {
+				askPrice = price;
+				topAsks[0].put("p", price);
+			}
 		} else if (tickType == TickType.LAST || tickType == TickType.DELAYED_LAST) {
 			lastTickPrice = price;
 		} else if (tickType == TickType.CLOSE || tickType == TickType.DELAYED_CLOSE) {
@@ -209,13 +238,23 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 		if (_debug)
 			info(_contract.shownName() + " tickSize() tickType " + tickType + " size " + size);
 		if (tickType == TickType.BID_SIZE || tickType == TickType.DELAYED_BID_SIZE) {
-			topBids[0].put("s", size);
-			if (topBids[0].getDouble("p") != null && tickDataInited)
-				broadcastTop(false);
+			String payload = null;
+			synchronized (topLock) {
+				topBids[0].put("s", size);
+				if (topBids[0].getDouble("p") != null && tickDataInited)
+					payload = onTopSideUpdatedLocked(true);
+			}
+			if (payload != null)
+				publishTopPayload(payload, false);
 		} else if (tickType == TickType.ASK_SIZE || tickType == TickType.DELAYED_ASK_SIZE) {
-			topAsks[0].put("s", size);
-			if (topAsks[0].getDouble("p") != null && tickDataInited)
-				broadcastTop(false);
+			String payload = null;
+			synchronized (topLock) {
+				topAsks[0].put("s", size);
+				if (topAsks[0].getDouble("p") != null && tickDataInited)
+					payload = onTopSideUpdatedLocked(false);
+			}
+			if (payload != null)
+				publishTopPayload(payload, false);
 		} else if (tickType == TickType.LAST_SIZE || tickType == TickType.DELAYED_LAST_SIZE) {
 			lastTickSize = size;
 		} else if (tickType == TickType.VOLUME || tickType == TickType.DELAYED_VOLUME) {
@@ -323,8 +362,10 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 			info(_contract.shownName() + " tickString() tickType " + tickType + " VALUE: " + value);
 		if (tickType == TickType.LAST_TIMESTAMP) {
 			lastTickTime = Long.parseLong(value) * 1000;
-			if (delayMs == null || delayMs != 0L)
-				delayMs = 0L;
+			synchronized (topLock) {
+				if (delayMs == null || delayMs != 0L)
+					delayMs = 0L;
+			}
 			if (lastTickSize != null)
 				recordLastTrade();
 			lastTickSize = null;
@@ -333,8 +374,10 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 			long exchangeTimeMs = Long.parseLong(value) * 1000L;
 			long currentTimeMs = System.currentTimeMillis();
 			long tmpDelayMs = ((currentTimeMs - exchangeTimeMs) / 60000) * 60000;
-			if (delayMs == null || tmpDelayMs < delayMs)
-				delayMs = tmpDelayMs;
+			synchronized (topLock) {
+				if (delayMs == null || tmpDelayMs < delayMs)
+					delayMs = tmpDelayMs;
+			}
 			if (lastTickSize != null)
 				recordLastTrade();
 			lastTickSize = null;
@@ -346,15 +389,99 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 	@Override
 	public void tickSnapshotEnd() {
 		// This function suddenly does not work. 20200514
-		tickDataInited = true;
-		broadcastTop(true);
+		String payload = null;
+		synchronized (topLock) {
+			tickDataInited = true;
+			if (!closed && broadcastTopEnabled && hasTopPrice()) {
+				if (pendingFlush != null) {
+					pendingFlush.cancel(false);
+					pendingFlush = null;
+				}
+				flushGen++;
+				payload = snapshotTopPayloadLocked();
+			}
+		}
+		if (payload != null)
+			publishTopPayload(payload, true);
 	}
 
-	private void broadcastTop(boolean verbose) {
-		if (broadcastTopLambda != null) {
-			Redis.exec(broadcastTopLambda);
-			if (verbose)
-				log(">>> broadcast top " + publishODBKChannel);
+	private boolean hasTopPrice() {
+		return topBids[0].getDouble("p") != null || topAsks[0].getDouble("p") != null;
+	}
+
+	private String onTopSideUpdatedLocked(boolean isBid) {
+		if (!broadcastTopEnabled || closed)
+			return null;
+		if (isBid)
+			bidDirty = true;
+		else
+			askDirty = true;
+		// Flush immediately once both sides arrive in the same window.
+		if (bidDirty && askDirty) {
+			if (pendingFlush != null) {
+				pendingFlush.cancel(false);
+				pendingFlush = null;
+			}
+			flushGen++;
+			return snapshotTopPayloadLocked();
+		}
+		// Leading-edge fixed cap: do not push back an already-scheduled flush.
+		if (pendingFlush == null) {
+			final long gen = ++flushGen;
+			pendingFlush = TOP_FLUSH_EXECUTOR.schedule(() -> flushPendingTop(gen), TOP_COALESCE_MS, TimeUnit.MILLISECONDS);
+		}
+		return null;
+	}
+
+	private void flushPendingTop(long gen) {
+		String payload;
+		synchronized (topLock) {
+			if (closed || gen != flushGen || !broadcastTopEnabled || (!bidDirty && !askDirty))
+				return;
+			pendingFlush = null;
+			payload = snapshotTopPayloadLocked();
+		}
+		publishTopPayload(payload, false);
+	}
+
+	private String snapshotTopPayloadLocked() {
+		bidDirty = false;
+		askDirty = false;
+		topDataSnapshot.set(2, System.currentTimeMillis());
+		topDataSnapshot.set(3, delayMs);
+		return JSON.toJSONString(topDataSnapshot);
+	}
+
+	private void publishTopPayload(String payload, boolean verbose) {
+		if (!broadcastTopEnabled || payload == null)
+			return;
+		Redis.exec(new Consumer<Jedis>() {
+			@Override
+			public void accept(Jedis t) {
+				// Dont do this when same depth handler is working.
+				Long depthT = DeepMktDataHandler.CHANNEL_TIME.get(publishODBKChannel);
+				if (depthT == null || depthT < System.currentTimeMillis() - 1000) {
+					if (_debug)
+						warn("Publish to " + publishODBKChannel);
+					t.publish(publishODBKChannel, payload);
+				} else if (_debug)
+					warn("Dont publish to " + publishODBKChannel);
+			}
+		});
+		if (verbose)
+			log(">>> broadcast top " + publishODBKChannel);
+	}
+
+	public void close() {
+		synchronized (topLock) {
+			closed = true;
+			bidDirty = false;
+			askDirty = false;
+			flushGen++;
+			if (pendingFlush != null) {
+				pendingFlush.cancel(false);
+				pendingFlush = null;
+			}
 		}
 	}
 
@@ -362,14 +489,17 @@ public class TopMktDataHandler implements ITopMktDataHandler{
 	public void marketDataType(int marketDataType) {
 		// https://interactivebrokers.github.io/tws-api/market_data_type.html
 		// Switch to live (1) frozen (2) delayed (3) or delayed frozen (4)
-		if (marketDataType == 1) {
-			info(_contract.shownName() + " marketDataType() " + marketDataType);
-			delayMs = 0L;
-		} else {
-			warn(_contract.shownName() + " marketDataType() " + marketDataType);
-			if (nowMarketDataType == null || nowMarketDataType != marketDataType) {
-				delayMs = null;
+		synchronized (topLock) {
+			if (marketDataType == 1) {
+				info(_contract.shownName() + " marketDataType() " + marketDataType);
+				delayMs = 0L;
+			} else {
+				warn(_contract.shownName() + " marketDataType() " + marketDataType);
+				if (nowMarketDataType == null || nowMarketDataType != marketDataType) {
+					delayMs = null;
+				}
 			}
+			nowMarketDataType = marketDataType;
 		}
 		Redis.setex(cacheKey, 86400, String.valueOf(marketDataType));
 	}

@@ -97,8 +97,6 @@ public class GatewayController extends BaseIBController {
 	private ConcurrentHashMap<Integer, String> _depthTaskByReqID = new ConcurrentHashMap<>();
 	private ConcurrentHashMap<String, Set<String>> _depthShareHost = new ConcurrentHashMap<>();
 	private final boolean isSmartDepth = false;
-	// Set after usopt 2103/2108, cleared on the next usopt 2104 before top is re-requested.
-	private boolean usoptDown = false;
 	private String CACHE_SUB_TOP_KEY = "IBGateway:SubTop:" + _name ;
 	private String CACHE_SUB_DEPTH_KEY = "IBGateway:SubDepth:" + _name ;
 	private static class ReqData {
@@ -124,6 +122,18 @@ public class GatewayController extends BaseIBController {
 	private final ConcurrentHashMap<String, SubData> subDataTopKeyMap = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<String, SubData> subDataDepthKeyMap = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<Integer, ReqData> apiIdReqDataMap = new ConcurrentHashMap<>();
+	private final Object mktDataSubLock = new Object();
+	private volatile IBApiController mktDataTypeController = null;
+
+	private void ensureDelayedMarketDataType(boolean force) {
+		IBApiController api = _apiController;
+		if (api == null || !isConnected())
+			return;
+		if (force || mktDataTypeController != api) {
+			api.reqMktDataType(MarketDataType.DELAYED);
+			mktDataTypeController = api;
+		}
+	}
 
 	private void cacheSubKey(String cacheKey, String name, String value) {
 //		value: "1" == success, "2" == error
@@ -157,24 +167,42 @@ public class GatewayController extends BaseIBController {
 
 	private void handleSubscribeError(int id) {
 		final String ErrorFlag = "2";
-		if (apiIdReqDataMap.containsKey(id)) {
-			ReqData reqData = apiIdReqDataMap.get(id);
-			String key = reqData.key;
-			String hostName = reqData.hostName;
+		synchronized (mktDataSubLock) {
+			if (apiIdReqDataMap.containsKey(id)) {
+				ReqData reqData = apiIdReqDataMap.get(id);
+				String key = reqData.key;
+				String hostName = reqData.hostName;
 
-			if (subDataDepthKeyMap.containsKey(key)) {
-				cacheSubKey(CACHE_SUB_DEPTH_KEY, key, ErrorFlag);
-				if (_depthShareHost.containsKey(key) && _depthShareHost.get(key).contains(hostName)) {
-					_depthShareHost.get(key).remove(hostName);
+				if (subDataDepthKeyMap.containsKey(key)) {
+					cacheSubKey(CACHE_SUB_DEPTH_KEY, key, ErrorFlag);
+					if (hostName != null && _depthShareHost.containsKey(key) && _depthShareHost.get(key).contains(hostName)) {
+						_depthShareHost.get(key).remove(hostName);
+					}
 				}
-			}
-			if (subDataTopKeyMap.containsKey(key)) {
-				cacheSubKey(CACHE_SUB_TOP_KEY, key, ErrorFlag);
-				if (_topShareHost.containsKey(key) && _topShareHost.get(key).contains(hostName)) {
-					_topShareHost.get(key).remove(hostName);
+				if (subDataTopKeyMap.containsKey(key)) {
+					cacheSubKey(CACHE_SUB_TOP_KEY, key, ErrorFlag);
+					if (hostName != null && _topShareHost.containsKey(key) && _topShareHost.get(key).contains(hostName)) {
+						_topShareHost.get(key).remove(hostName);
+					}
 				}
 			}
 		}
+	}
+
+	private void rebindReqId(ConcurrentHashMap<String, SubData> subDataMap,
+			ConcurrentHashMap<String, Set<String>> shareHostMap, String jobKey, int newQid) {
+		String hostName = null;
+		SubData oldData = subDataMap.get(jobKey);
+		if (oldData != null) {
+			ReqData oldReq = apiIdReqDataMap.remove(oldData.apiId);
+			if (oldReq != null)
+				hostName = oldReq.hostName;
+		}
+		Set<String> hosts = shareHostMap.get(jobKey);
+		if (hosts != null && !hosts.isEmpty() && (hostName == null || !hosts.contains(hostName)))
+			hostName = hosts.iterator().next();
+		apiIdReqDataMap.put(newQid, new ReqData(jobKey, hostName));
+		subDataMap.put(jobKey, new SubData(newQid, SubState.SUCCESS));
 	}
 
 	private int subscribeDepthData(IBContract contract, double sizeMultiplier) {
@@ -184,7 +212,6 @@ public class GatewayController extends BaseIBController {
 		// 	err("Task dulicated, skip subscribing depth data " + jobKey);
 		// 	return 0;
 		// }
-		_apiController.reqMktDataType(MarketDataType.DELAYED);
 
 		log("Subscribe depth data for " + jobKey + ", exchange: " + contract.exchange());
 		int numOfRows = 10;
@@ -223,57 +250,63 @@ public class GatewayController extends BaseIBController {
 		if (contractDetail == null) return 0;
 
 		String jobKey = contract.exchange() + ":" + contract.pair();
-		shareHostSet(_depthShareHost, jobKey).add(hostName);
+		synchronized (mktDataSubLock) {
+			if (!isRealConnected()) return 0;
+			shareHostSet(_depthShareHost, jobKey).add(hostName);
 
-		unsubscribeDepthData(contract);
-		int qid = subscribeDepthData(contract, sizeMultiplierOf(contractDetail));
-		cacheSubKey(CACHE_SUB_DEPTH_KEY, jobKey, "1");
+			ensureDelayedMarketDataType(false);
+			unsubscribeDepthData(contract);
+			int qid = subscribeDepthData(contract, sizeMultiplierOf(contractDetail));
+			cacheSubKey(CACHE_SUB_DEPTH_KEY, jobKey, "1");
 
-//		remove cache qid data before mark new qid data
-		if (subDataDepthKeyMap.containsKey(jobKey)) {
-			SubData data = subDataDepthKeyMap.get(jobKey);
-			apiIdReqDataMap.remove(data.apiId);
+//			remove cache qid data before mark new qid data
+			if (subDataDepthKeyMap.containsKey(jobKey)) {
+				SubData data = subDataDepthKeyMap.get(jobKey);
+				apiIdReqDataMap.remove(data.apiId);
+			}
+			apiIdReqDataMap.put(qid, new ReqData(jobKey, hostName));
+			subDataDepthKeyMap.put(jobKey, new SubData(qid, SubState.SUCCESS));
+
+			return qid;
 		}
-		apiIdReqDataMap.put(qid, new ReqData(jobKey, hostName));
-		subDataDepthKeyMap.put(jobKey, new SubData(qid, SubState.SUCCESS));
-
-		return qid;
 	}
 
 	private int unsubscribeDepthData(IBContract contract) {
-		// String jobKey = contract.pair();
-		String jobKey = contract.exchange() + ":" + contract.pair();
-		DeepMktDataHandler handler = _depthTasks.get(jobKey);
-		if (_depthTasks.get(jobKey) == null) {
-			err("Task not exist, skip canceling depth data " + jobKey);
-			return 0;
+		synchronized (mktDataSubLock) {
+			// String jobKey = contract.pair();
+			String jobKey = contract.exchange() + ":" + contract.pair();
+			DeepMktDataHandler handler = _depthTasks.get(jobKey);
+			if (_depthTasks.get(jobKey) == null) {
+				err("Task not exist, skip canceling depth data " + jobKey);
+				return 0;
+			}
+			log("Cancel depth data for " + jobKey);
+			_apiController.cancelDeepMktData(isSmartDepth, handler);
+			int qid = _apiController.lastReqId();
+			_depthTasks.remove(jobKey);
+			return qid;
 		}
-		log("Cancel depth data for " + jobKey);
-		_apiController.cancelDeepMktData(isSmartDepth, handler);
-		int qid = _apiController.lastReqId();
-		_depthTasks.remove(jobKey);
-		return qid;
 	}
 
 	private int unsubscribeDepthDataAndMarkHost(IBContract contract, String hostName) {
 		// String jobKey = contract.pair();
 		String jobKey = contract.exchange() + ":" + contract.pair();
-		if (subDataDepthKeyMap.containsKey(jobKey)) {
-			SubData data = subDataDepthKeyMap.get(jobKey);
-			apiIdReqDataMap.remove(data.apiId);
-			subDataDepthKeyMap.remove(jobKey);
-		}
+		synchronized (mktDataSubLock) {
+			int qid = 0;
+			Set<String> depthHosts = _depthShareHost.get(jobKey);
+			if (depthHosts != null) depthHosts.remove(hostName);
 
-		int qid = 0;
-		Set<String> depthHosts = _depthShareHost.get(jobKey);
-		if (depthHosts != null) depthHosts.remove(hostName);
-
-		if (depthHosts == null || depthHosts.isEmpty()) {
-			qid = unsubscribeDepthData(contract);
-			_depthShareHost.remove(jobKey);
-			delCacheSubKey(CACHE_SUB_DEPTH_KEY, jobKey);
+			if (depthHosts == null || depthHosts.isEmpty()) {
+				if (subDataDepthKeyMap.containsKey(jobKey)) {
+					SubData data = subDataDepthKeyMap.remove(jobKey);
+					apiIdReqDataMap.remove(data.apiId);
+				}
+				qid = unsubscribeDepthData(contract);
+				_depthShareHost.remove(jobKey);
+				delCacheSubKey(CACHE_SUB_DEPTH_KEY, jobKey);
+			}
+			return qid;
 		}
-		return qid;
 	}
 
 	////////////////////////////////////////////////////////////////
@@ -296,60 +329,146 @@ public class GatewayController extends BaseIBController {
 		return contractDetail.getDoubleValue("suggestedSizeIncrement");
 	}
 
-	private int subscribeTopData(IBContract contract, double sizeMultiplier) {
+	private static final Map<String, TopMktDataHandler.MarketRegion> EXCHANGE_REGION;
+	private static final Set<String> US_TIMEZONES = Set.of(
+			"US/EASTERN", "US/CENTRAL", "US/MOUNTAIN", "US/PACIFIC", "US/ALASKA", "US/HAWAII",
+			"AMERICA/NEW_YORK", "AMERICA/CHICAGO", "AMERICA/DENVER", "AMERICA/LOS_ANGELES", "AMERICA/PHOENIX");
+	private static final Set<String> CA_TIMEZONES = Set.of(
+			"AMERICA/TORONTO", "AMERICA/VANCOUVER", "AMERICA/MONTREAL",
+			"AMERICA/EDMONTON", "AMERICA/WINNIPEG", "AMERICA/HALIFAX");
+	private static final Set<String> HK_APAC_TIMEZONES = Set.of(
+			"ASIA/HONG_KONG", "ASIA/SHANGHAI", "ASIA/CHONGQING", "ASIA/SINGAPORE",
+			"ASIA/TAIPEI", "ASIA/SEOUL", "ASIA/KOLKATA", "ASIA/CALCUTTA",
+			"ASIA/BANGKOK", "ASIA/JAKARTA", "ASIA/KUALA_LUMPUR", "ASIA/MANILA", "ASIA/HO_CHI_MINH");
+	private static final Set<String> EU_TIMEZONES = Set.of(
+			"MET", "CET", "GMT", "BST", "WET", "EET");
+	static {
+		Map<String, TopMktDataHandler.MarketRegion> m = new HashMap<>();
+		registerExchanges(m, TopMktDataHandler.MarketRegion.US,
+				"NYSE", "NASDAQ", "ISLAND", "ARCA", "AMEX", "BATS", "BYX", "EDGX", "EDGA",
+				"IEX", "MEMX", "PSX", "BEX", "CHX", "NYSENAT", "LTSE", "DRCTEDGE", "EDGEA",
+				"PEARL", "PINK", "OTCBB", "VALUE",
+				"CBOE", "CBOE2", "OPRA", "NASDAQOM", "NASDAQBX", "PHLX", "ISE", "BOX",
+				"MIAX", "GEMINI", "MERCURY", "EMERALD", "PSE", "SAPPHIRE",
+				"CME", "CBOT", "ECBOT", "NYMEX", "COMEX", "CFE", "ICEUS", "NYBOT", "GLOBEX", "CMECRYPTO", "PAXOS");
+		registerExchanges(m, TopMktDataHandler.MarketRegion.CA,
+				"TSE", "VENTURE", "CDE", "PURE", "OMEGA", "CHIXCA", "ALPHA", "LYNX", "MATCHNOW", "AEQUITAS", "NEO");
+		registerExchanges(m, TopMktDataHandler.MarketRegion.HK_APAC,
+				"SEHK", "HKFE", "SEHKNTL", "SEHKSZSE", "SEHKSTAR", "SGX",
+				"KSE", "NSE", "BSE", "TWSE", "TAIFEX", "SHSE", "SZSE");
+		registerExchanges(m, TopMktDataHandler.MarketRegion.JP,
+				"TSEJ", "OSE.JPN", "CHIXJ", "JAPANNEXT", "SBSH");
+		registerExchanges(m, TopMktDataHandler.MarketRegion.AU,
+				"ASX", "SNFE", "CHIXAU", "ASXCEN");
+		registerExchanges(m, TopMktDataHandler.MarketRegion.EU,
+				"EUREX", "DTB", "SOFFEX", "LSE", "LSEETF", "IBIS", "IBIS2", "FWB", "FWB2",
+				"SWB", "SWB2", "GETTEX", "GETTEX2", "SBF", "MONEP", "AEB", "FTA",
+				"BVME", "IDEM", "BM", "MEFFRV", "SWX", "VIRTX", "ICEEU", "LIFFE",
+				"SFB", "OMS", "OMXNO", "OSE", "HEX", "CPH", "VSE", "WSE", "PRA",
+				"BUX", "ENEXT.BE", "LISB", "TRQXEN", "CHIXEN", "BATEEN", "DXEDE", "TGATE");
+		EXCHANGE_REGION = Collections.unmodifiableMap(m);
+	}
+
+	private static void registerExchanges(Map<String, TopMktDataHandler.MarketRegion> map,
+			TopMktDataHandler.MarketRegion region, String... exchanges) {
+		for (String exch : exchanges)
+			map.put(exch, region);
+	}
+
+	private static TopMktDataHandler.MarketRegion regionOfExchange(String rawExchange) {
+		if (rawExchange == null)
+			return null;
+		String exch = rawExchange.trim().toUpperCase(Locale.ROOT);
+		if (exch.isEmpty() || "SMART".equals(exch) || "IDEALPRO".equals(exch) || "FXCONV".equals(exch))
+			return null;
+		return EXCHANGE_REGION.get(exch);
+	}
+
+	private static TopMktDataHandler.MarketRegion regionOfTimezone(String rawTz) {
+		if (rawTz == null)
+			return null;
+		String tz = rawTz.trim().toUpperCase(Locale.ROOT);
+		if (tz.isEmpty())
+			return null;
+		if ("ASIA/TOKYO".equals(tz) || "JAPAN".equals(tz))
+			return TopMktDataHandler.MarketRegion.JP;
+		if (tz.startsWith("AUSTRALIA/"))
+			return TopMktDataHandler.MarketRegion.AU;
+		if (HK_APAC_TIMEZONES.contains(tz))
+			return TopMktDataHandler.MarketRegion.HK_APAC;
+		if (tz.startsWith("EUROPE/") || EU_TIMEZONES.contains(tz))
+			return TopMktDataHandler.MarketRegion.EU;
+		if (tz.startsWith("CANADA/") || CA_TIMEZONES.contains(tz))
+			return TopMktDataHandler.MarketRegion.CA;
+		if (tz.startsWith("US/") || US_TIMEZONES.contains(tz))
+			return TopMktDataHandler.MarketRegion.US;
+		return null;
+	}
+
+	// Priority: direct non-SMART exchange -> primaryExch -> non-conflicting validExchanges -> timeZoneId -> UNKNOWN.
+	static TopMktDataHandler.MarketRegion classifyMarketRegion(IBContract contract, JSONObject contractDetail) {
+		if (contract != null) {
+			TopMktDataHandler.MarketRegion byDirect = regionOfExchange(contract.exchange());
+			if (byDirect != null)
+				return byDirect;
+			TopMktDataHandler.MarketRegion byPrimary = regionOfExchange(contract.primaryExch());
+			if (byPrimary != null)
+				return byPrimary;
+		}
+		if (contractDetail != null) {
+			JSONObject detailContract = contractDetail.getJSONObject("contract");
+			if (detailContract != null) {
+				TopMktDataHandler.MarketRegion byDetailPrimary = regionOfExchange(detailContract.getString("primaryExch"));
+				if (byDetailPrimary != null)
+					return byDetailPrimary;
+			}
+			String validExchanges = contractDetail.getString("validExchanges");
+			if (validExchanges != null && !validExchanges.isEmpty()) {
+				TopMktDataHandler.MarketRegion candidate = null;
+				boolean conflict = false;
+				for (String token : validExchanges.split(",")) {
+					TopMktDataHandler.MarketRegion reg = regionOfExchange(token);
+					if (reg == null)
+						continue;
+					if (candidate == null) {
+						candidate = reg;
+					} else if (candidate != reg) {
+						conflict = true;
+						break;
+					}
+				}
+				if (!conflict && candidate != null)
+					return candidate;
+			}
+			TopMktDataHandler.MarketRegion byTz = regionOfTimezone(contractDetail.getString("timeZoneId"));
+			if (byTz != null)
+				return byTz;
+		}
+		return TopMktDataHandler.MarketRegion.UNKNOWN;
+	}
+
+	private int subscribeTopData(IBContract contract, double sizeMultiplier, TopMktDataHandler.MarketRegion marketRegion) {
 		// String jobKey = contract.pair();
 		String jobKey = contract.exchange() + ":" + contract.pair();
 		boolean isOptType = contract.secType() == SecType.OPT || contract.secType() == SecType.FOP;
-		// if (isOptType && _optionTopTasks.get(jobKey) != null) {
-		// 	log("Task dulicated, skip subscribing option top data " + jobKey);
-		// 	return 0;
-		// } else if (!isOptType && _topTasks.get(jobKey) != null) {
-		// 	log("Task dulicated, skip subscribing top data " + jobKey);
-		// 	return 0;
-		// }
-
-		_apiController.reqMktDataType(MarketDataType.DELAYED);
+		String genericTickList = "";
+		boolean broadcastTop = true, broadcastTick = true;
+		boolean snapshot = false, regulatorySnapshot = false;
 
 		if (isOptType) {
 			log("Subscribe option top data for " + jobKey + ", exchange: " + contract.exchange());
-			String genericTickList = "";
-			boolean broadcastTop = true, broadcastTick = true;
-			OptionTopMktDataHandler handler = new OptionTopMktDataHandler(contract, _name, broadcastTop, broadcastTick);
+			OptionTopMktDataHandler handler = new OptionTopMktDataHandler(contract, _name, broadcastTop, broadcastTick, marketRegion);
 			handler.setMktCacheKey(CACHE_SUB_TOP_KEY + ":" + contract.exchange() + ":" + contract.pair() + ":mkt");
-
-			// Request snapshot, then updates
-			boolean snapshot = true, regulatorySnapshot = false;
+			_optionTopTasks.put(jobKey, handler);
 			_apiController.reqOptionMktData(contract, genericTickList, snapshot, regulatorySnapshot, handler);
-
-			snapshot = false;
-			regulatorySnapshot = false;
-			// Unsubscribe logic uses handlers and unique reqIds (ticker IDs).
-			// Since reqId increments per request, different requests utilize different handlers.
-			OptionTopMktDataHandler handler2 = new OptionTopMktDataHandler(contract, _name, broadcastTop, broadcastTick);
-			handler2.setMktCacheKey(CACHE_SUB_TOP_KEY + ":" + contract.exchange() + ":" + contract.pair() + ":mkt");
-			_optionTopTasks.put(jobKey, handler2);
-			_apiController.reqOptionMktData(contract, genericTickList, snapshot, regulatorySnapshot, handler2);
 		} else {
 			log("Subscribe top data for " + jobKey + ", exchange: " + contract.exchange());
-			boolean broadcastTop = true, broadcastTick = true;
-			TopMktDataHandler handler = new TopMktDataHandler(contract, _name, sizeMultiplier, broadcastTop, broadcastTick);
+			TopMktDataHandler handler = new TopMktDataHandler(contract, _name, sizeMultiplier, broadcastTop, broadcastTick, marketRegion);
 			handler.setMktCacheKey(CACHE_SUB_TOP_KEY + ":" + contract.exchange() + ":" + contract.pair() + ":mkt");
 			// See <Generic tick required> at
 			// https://interactivebrokers.github.io/tws-api/tick_types.html
-			String genericTickList = "";
-
-			// Request snapshot, then updates
-			boolean snapshot = true, regulatorySnapshot = false;
+			_topTasks.put(jobKey, handler);
 			_apiController.reqTopMktData(contract, genericTickList, snapshot, regulatorySnapshot, handler);
-
-			snapshot = false;
-			regulatorySnapshot = false;
-			// Unsubscribe logic uses handlers and unique reqIds (ticker IDs).
-			// Since reqId increments per request, different requests utilize different handlers.
-			TopMktDataHandler handler2 = new TopMktDataHandler(contract, _name, sizeMultiplier, broadcastTop, broadcastTick);
-			handler2.setMktCacheKey(CACHE_SUB_TOP_KEY + ":" + contract.exchange() + ":" + contract.pair() + ":mkt");
-			_topTasks.put(jobKey, handler2);
-			_apiController.reqTopMktData(contract, genericTickList, snapshot, regulatorySnapshot, handler2);
 		}
 		int qid = _apiController.lastReqId();
 		_topTaskByReqID.put(qid, jobKey); // reference for error msg
@@ -363,70 +482,79 @@ public class GatewayController extends BaseIBController {
 		JSONObject contractDetail = ContractDetailsHandler.findDetails(contract);
 		if (contractDetail == null) return 0;
 
-		shareHostSet(_topShareHost, jobKey).add(hostName);
+		TopMktDataHandler.MarketRegion marketRegion = classifyMarketRegion(contract, contractDetail);
+		synchronized (mktDataSubLock) {
+			if (!isRealConnected()) return 0;
+			shareHostSet(_topShareHost, jobKey).add(hostName);
 
-		unsubscribeTopData(contract);
-		int qid = subscribeTopData(contract, sizeMultiplierOf(contractDetail));
-		cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+			ensureDelayedMarketDataType(false);
+			unsubscribeTopData(contract);
+			int qid = subscribeTopData(contract, sizeMultiplierOf(contractDetail), marketRegion);
+			cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
 
-//		remove cache qid data before mark new qid data
-		if (subDataTopKeyMap.containsKey(jobKey)) {
-			SubData data = subDataTopKeyMap.get(jobKey);
-			apiIdReqDataMap.remove(data.apiId);
+//			remove cache qid data before mark new qid data
+			if (subDataTopKeyMap.containsKey(jobKey)) {
+				SubData data = subDataTopKeyMap.get(jobKey);
+				apiIdReqDataMap.remove(data.apiId);
+			}
+			apiIdReqDataMap.put(qid, new ReqData(jobKey, hostName));
+			subDataTopKeyMap.put(jobKey, new SubData(qid, SubState.SUCCESS));
+
+			return qid;
 		}
-		apiIdReqDataMap.put(qid, new ReqData(jobKey, hostName));
-		subDataTopKeyMap.put(jobKey, new SubData(qid, SubState.SUCCESS));
-
-		return qid;
 	}
 
 
-		private int unsubscribeTopData(IBContract contract) {
-		// String jobKey = contract.pair();
-		String jobKey = contract.exchange() + ":" + contract.pair();
-		boolean isOptType = contract.secType() == SecType.OPT || contract.secType() == SecType.FOP;
-		if (isOptType && _optionTopTasks.get(jobKey) == null) {
-			err("Task not exist, skip canceling option top data " + jobKey);
-			return 0;
-		} else if (!isOptType && _topTasks.get(jobKey) == null) {
-			err("Task not exist, skip canceling top data " + jobKey);
-			return 0;
-		}
+	private int unsubscribeTopData(IBContract contract) {
+		synchronized (mktDataSubLock) {
+			// String jobKey = contract.pair();
+			String jobKey = contract.exchange() + ":" + contract.pair();
+			boolean isOptType = contract.secType() == SecType.OPT || contract.secType() == SecType.FOP;
+			if (isOptType && _optionTopTasks.get(jobKey) == null) {
+				err("Task not exist, skip canceling option top data " + jobKey);
+				return 0;
+			} else if (!isOptType && _topTasks.get(jobKey) == null) {
+				err("Task not exist, skip canceling top data " + jobKey);
+				return 0;
+			}
 
-		if (isOptType) {
-			OptionTopMktDataHandler optHandler = _optionTopTasks.get(jobKey);
-			log("Cancel option top data for " + jobKey);
-			// _apiController.cancelTopMktData(optHandler);
-			_apiController.cancelOptionTopMktData(optHandler);
-			_optionTopTasks.remove(jobKey);
-		} else {
-			TopMktDataHandler handler = _topTasks.get(jobKey);
-			log("Cancel top data for " + jobKey);
-			_apiController.cancelTopMktData(handler);
-			_topTasks.remove(jobKey);
+			if (isOptType) {
+				OptionTopMktDataHandler optHandler = _optionTopTasks.get(jobKey);
+				optHandler.close();
+				log("Cancel option top data for " + jobKey);
+				// _apiController.cancelTopMktData(optHandler);
+				_apiController.cancelOptionTopMktData(optHandler);
+				_optionTopTasks.remove(jobKey);
+			} else {
+				TopMktDataHandler handler = _topTasks.get(jobKey);
+				handler.close();
+				log("Cancel top data for " + jobKey);
+				_apiController.cancelTopMktData(handler);
+				_topTasks.remove(jobKey);
+			}
+			int qid = _apiController.lastReqId();
+			return qid;
 		}
-		int qid = _apiController.lastReqId();
-		return qid;
 	}
 	int unsubscribeTopDataAndMarkHost(IBContract contract, String hostName) {
 		// String jobKey = contract.pair();
 		String jobKey = contract.exchange() + ":" + contract.pair();
-		if (subDataTopKeyMap.containsKey(jobKey)) {
-			SubData data = subDataTopKeyMap.get(jobKey);
-			apiIdReqDataMap.remove(data.apiId);
-			subDataTopKeyMap.remove(jobKey);
-		}
+		synchronized (mktDataSubLock) {
+			int qid = 0;
+			Set<String> topHosts = _topShareHost.get(jobKey);
+			if (topHosts != null) topHosts.remove(hostName);
 
-		int qid = 0;
-		Set<String> topHosts = _topShareHost.get(jobKey);
-		if (topHosts != null) topHosts.remove(hostName);
-
-		if (topHosts == null || topHosts.isEmpty()) {
-			qid = unsubscribeTopData(contract);
-			_topShareHost.remove(jobKey);
-			delCacheSubKey(CACHE_SUB_TOP_KEY, jobKey);
+			if (topHosts == null || topHosts.isEmpty()) {
+				if (subDataTopKeyMap.containsKey(jobKey)) {
+					SubData data = subDataTopKeyMap.remove(jobKey);
+					apiIdReqDataMap.remove(data.apiId);
+				}
+				qid = unsubscribeTopData(contract);
+				_topShareHost.remove(jobKey);
+				delCacheSubKey(CACHE_SUB_TOP_KEY, jobKey);
+			}
+			return qid;
 		}
-		return qid;
 	}
 
 
@@ -444,67 +572,301 @@ public class GatewayController extends BaseIBController {
 	// 	return qid;
 	// }
 
-	private void restartMarketData() {
-		info("Re-subscribe all depth data");
-		DeepMktDataHandler[] handlers1 = _depthTasks.values().toArray(new DeepMktDataHandler[0]);
-		for (DeepMktDataHandler h : handlers1) {
+	private boolean resubscribeOneDepth(DeepMktDataHandler h) {
+		synchronized (mktDataSubLock) {
+			if (!isConnected() || _apiController == null)
+				return false;
 			IBContract contract = h.contract();
-
-			unsubscribeDepthData(contract);
-			subscribeDepthData(contract, h.getSizeMultiplier());
 			String jobKey = contract.exchange() + ":" + contract.pair();
+			Set<String> hosts = _depthShareHost.get(jobKey);
+			if (_depthTasks.get(jobKey) != h || hosts == null || hosts.isEmpty())
+				return false;
+			unsubscribeDepthData(contract);
+			int qid = subscribeDepthData(contract, h.getSizeMultiplier());
+			rebindReqId(subDataDepthKeyMap, _depthShareHost, jobKey, qid);
 			cacheSubKey(CACHE_SUB_DEPTH_KEY, jobKey, "1");
+			return true;
+		}
+	}
+
+	private boolean resubscribeOneTop(TopMktDataHandler h) {
+		synchronized (mktDataSubLock) {
+			if (!isConnected() || _apiController == null)
+				return false;
+			IBContract contract = h.contract();
+			String jobKey = contract.exchange() + ":" + contract.pair();
+			Set<String> hosts = _topShareHost.get(jobKey);
+			if (_topTasks.get(jobKey) != h || hosts == null || hosts.isEmpty())
+				return false;
+			unsubscribeTopData(contract);
+			int qid = subscribeTopData(contract, h.getSizeMultiplier(), h.marketRegion());
+			rebindReqId(subDataTopKeyMap, _topShareHost, jobKey, qid);
+			cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+			return true;
+		}
+	}
+
+	private boolean resubscribeOneOptionTop(OptionTopMktDataHandler h) {
+		synchronized (mktDataSubLock) {
+			if (!isConnected() || _apiController == null)
+				return false;
+			IBContract contract = h.contract();
+			String jobKey = contract.exchange() + ":" + contract.pair();
+			Set<String> hosts = _topShareHost.get(jobKey);
+			if (_optionTopTasks.get(jobKey) != h || hosts == null || hosts.isEmpty())
+				return false;
+			unsubscribeTopData(contract);
+			int qid = subscribeTopData(contract, 1.0, h.marketRegion());
+			rebindReqId(subDataTopKeyMap, _topShareHost, jobKey, qid);
+			cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+			return true;
+		}
+	}
+
+	private void resubscribeDepthOnly() {
+		DeepMktDataHandler[] depthTargets;
+		synchronized (mktDataSubLock) {
+			if (!isConnected() || _apiController == null)
+				return;
+			depthTargets = _depthTasks.values().toArray(new DeepMktDataHandler[0]);
+			if (depthTargets.length == 0)
+				return;
+			ensureDelayedMarketDataType(true);
+		}
+		info("Re-subscribe all depth data");
+		for (int i = 0; i < depthTargets.length; i++) {
+			if (!isConnected() || _apiController == null)
+				return;
+			boolean sent = resubscribeOneDepth(depthTargets[i]);
+			if (sent && i + 1 < depthTargets.length)
+				sleep(RESUB_PACING_MS);
+		}
+	}
+
+	private void restartMarketData() {
+		DeepMktDataHandler[] depthTargets;
+		TopMktDataHandler[] topTargets;
+		OptionTopMktDataHandler[] optionTargets;
+		synchronized (mktDataSubLock) {
+			if (!isConnected() || _apiController == null)
+				return;
+			depthTargets = _depthTasks.values().toArray(new DeepMktDataHandler[0]);
+			topTargets = _topTasks.values().toArray(new TopMktDataHandler[0]);
+			optionTargets = _optionTopTasks.values().toArray(new OptionTopMktDataHandler[0]);
+			ensureDelayedMarketDataType(true);
+		}
+		int remaining = depthTargets.length + topTargets.length + optionTargets.length;
+		info("Re-subscribe all depth data");
+		for (DeepMktDataHandler h : depthTargets) {
+			remaining--;
+			if (!isConnected() || _apiController == null)
+				return;
+			if (resubscribeOneDepth(h) && remaining > 0)
+				sleep(RESUB_PACING_MS);
 		}
 		info("Re-subscribe all top data");
-		TopMktDataHandler[] handlers2 = _topTasks.values().toArray(new TopMktDataHandler[0]);
-		for (TopMktDataHandler h : handlers2) {
-			IBContract contract = h.contract();
-
-			unsubscribeTopData(contract);
-			subscribeTopData(contract, h.getSizeMultiplier());
-			String jobKey = contract.exchange() + ":" + contract.pair();
-			cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+		for (TopMktDataHandler h : topTargets) {
+			remaining--;
+			if (!isConnected() || _apiController == null)
+				return;
+			if (resubscribeOneTop(h) && remaining > 0)
+				sleep(RESUB_PACING_MS);
 		}
 		info("Re-subscribe all option top data");
-		OptionTopMktDataHandler[] handlers3 = _optionTopTasks.values().toArray(new OptionTopMktDataHandler[0]);
-		for (OptionTopMktDataHandler h : handlers3) {
-			IBContract contract = h.contract();
-			unsubscribeTopData(contract);
-			subscribeTopData(contract, 1.0);
-			String jobKey = contract.exchange() + ":" + contract.pair();
-			cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+		for (OptionTopMktDataHandler h : optionTargets) {
+			remaining--;
+			if (!isConnected() || _apiController == null)
+				return;
+			if (resubscribeOneOptionTop(h) && remaining > 0)
+				sleep(RESUB_PACING_MS);
 		}
 	}
 
-	// Farm name is the suffix after the IB prefix. usopt.nj must not match usopt.
-	private static boolean isUsoptFarm(int errorCode, String errorMsg) {
+	static final int RESUB_US_TOP = 1 << 0;
+	static final int RESUB_US_OPT = 1 << 1;
+	static final int RESUB_US_FUTURE = 1 << 2;
+	static final int RESUB_CASH = 1 << 3;
+	static final int RESUB_HK_APAC = 1 << 4;
+	static final int RESUB_JP = 1 << 5;
+	static final int RESUB_AU = 1 << 6;
+	static final int RESUB_CA = 1 << 7;
+	static final int RESUB_EU = 1 << 8;
+	static final int RESUB_ALL_TOP = 1 << 9;
+	private static final int RESUB_NON_US_REGIONS = RESUB_HK_APAC | RESUB_JP | RESUB_AU | RESUB_CA | RESUB_EU;
+	private static final long RESUB_2104_DEBOUNCE_MS = 1500L;
+	private static final long RESUB_PACING_MS = 30L;
+
+	private final Object resub2104Lock = new Object();
+	private final Timer resub2104Timer = new Timer("GatewayController2104Resub", true);
+	private int pending2104Mask = 0;
+	private long pending2104CutoffMs = 0L;
+	private TimerTask pending2104Task = null;
+
+	// Farm name is the suffix after "OK:".
+	static String extractOkFarm(String errorMsg) {
 		if (errorMsg == null)
-			return false;
-		String marker;
-		if (errorCode == 2103)
-			marker = "broken:";
-		else if (errorCode == 2104)
-			marker = "OK:";
-		else if (errorCode == 2108)
-			marker = "demand.";
-		else
-			return false;
-		int at = errorMsg.indexOf(marker);
+			return null;
+		int at = errorMsg.indexOf("OK:");
 		if (at < 0)
-			return false;
-		return "usopt".equals(errorMsg.substring(at + marker.length()).trim());
+			return null;
+		String farm = errorMsg.substring(at + 3).trim();
+		return farm.isEmpty() ? null : farm;
 	}
 
-	private void resubscribeOptionTopOpenedBefore(long eventTimeMs) {
-		info("Re-subscribe option top data opened before usopt OK");
-		OptionTopMktDataHandler[] opts = _optionTopTasks.values().toArray(new OptionTopMktDataHandler[0]);
-		for (OptionTopMktDataHandler h : opts) {
-			if (h.subscribedAtMs() > eventTimeMs)
-				continue;
-			IBContract contract = h.contract();
-			unsubscribeTopData(contract);
-			subscribeTopData(contract, 1.0);
-			cacheSubKey(CACHE_SUB_TOP_KEY, contract.exchange() + ":" + contract.pair(), "1");
+	// Map each known farm to its asset and market region; unknown farms fall back to all top subscriptions.
+	static int farmResubMask(String farm) {
+		if ("usfarm".equals(farm) || "usfarm.nj".equals(farm))
+			return RESUB_US_TOP;
+		if ("usopt".equals(farm) || "usopt.nj".equals(farm))
+			return RESUB_US_OPT;
+		if ("usfuture".equals(farm) || "usfuture.nj".equals(farm))
+			return RESUB_US_FUTURE;
+		if ("cashfarm".equals(farm))
+			return RESUB_CASH;
+		if ("hfarm".equals(farm))
+			return RESUB_HK_APAC;
+		if ("jfarm".equals(farm))
+			return RESUB_JP;
+		if ("afarm".equals(farm))
+			return RESUB_AU;
+		if ("cafarm".equals(farm))
+			return RESUB_CA;
+		if ("eufarm".equals(farm) || "eufarmnj".equals(farm))
+			return RESUB_EU;
+		return RESUB_ALL_TOP;
+	}
+
+	private static boolean regionMatchesNonUsMask(TopMktDataHandler.MarketRegion region, int mask) {
+		if ((mask & RESUB_NON_US_REGIONS) == 0)
+			return false;
+		// Avoid enum switch so javac does not emit a synthetic $SwitchMap inner class.
+		if (region == null || region == TopMktDataHandler.MarketRegion.UNKNOWN)
+			return true;
+		if (region == TopMktDataHandler.MarketRegion.HK_APAC)
+			return (mask & RESUB_HK_APAC) != 0;
+		if (region == TopMktDataHandler.MarketRegion.JP)
+			return (mask & RESUB_JP) != 0;
+		if (region == TopMktDataHandler.MarketRegion.AU)
+			return (mask & RESUB_AU) != 0;
+		if (region == TopMktDataHandler.MarketRegion.CA)
+			return (mask & RESUB_CA) != 0;
+		if (region == TopMktDataHandler.MarketRegion.EU)
+			return (mask & RESUB_EU) != 0;
+		return false;
+	}
+
+	static boolean matchesTop(IBContract contract, TopMktDataHandler.MarketRegion region, int mask) {
+		if ((mask & RESUB_ALL_TOP) != 0)
+			return true;
+		SecType secType = contract.secType();
+		if (secType == SecType.CASH)
+			return (mask & RESUB_CASH) != 0;
+		boolean isUsOrUnknown = region == null
+				|| region == TopMktDataHandler.MarketRegion.US
+				|| region == TopMktDataHandler.MarketRegion.UNKNOWN;
+		if (secType == SecType.FUT)
+			return ((mask & RESUB_US_FUTURE) != 0 && isUsOrUnknown) || regionMatchesNonUsMask(region, mask);
+		return ((mask & RESUB_US_TOP) != 0 && isUsOrUnknown) || regionMatchesNonUsMask(region, mask);
+	}
+
+	static boolean matchesOptionTop(IBContract contract, TopMktDataHandler.MarketRegion region, int mask) {
+		if ((mask & RESUB_ALL_TOP) != 0)
+			return true;
+		SecType secType = contract.secType();
+		boolean isUsOrUnknown = region == null
+				|| region == TopMktDataHandler.MarketRegion.US
+				|| region == TopMktDataHandler.MarketRegion.UNKNOWN;
+		if (secType == SecType.FOP)
+			return ((mask & RESUB_US_FUTURE) != 0 && isUsOrUnknown) || regionMatchesNonUsMask(region, mask);
+		return ((mask & RESUB_US_OPT) != 0 && isUsOrUnknown) || regionMatchesNonUsMask(region, mask);
+	}
+
+	private void schedule2104Resubscribe(String errorMsg, long eventTimeMs) {
+		String farm = extractOkFarm(errorMsg);
+		if (farm == null)
+			return;
+		int mask = farmResubMask(farm);
+		synchronized (resub2104Lock) {
+			pending2104Mask |= mask;
+			if (eventTimeMs > pending2104CutoffMs)
+				pending2104CutoffMs = eventTimeMs;
+			if (pending2104Task != null)
+				pending2104Task.cancel();
+			TimerTask task = new TimerTask() {
+				@Override
+				public void run() {
+					flushPending2104Resubscribe(this);
+				}
+			};
+			pending2104Task = task;
+			resub2104Timer.schedule(task, RESUB_2104_DEBOUNCE_MS);
+		}
+	}
+
+	private void flushPending2104Resubscribe(TimerTask task) {
+		int mask;
+		long cutoffMs;
+		synchronized (resub2104Lock) {
+			if (pending2104Task != task)
+				return;
+			mask = pending2104Mask;
+			cutoffMs = pending2104CutoffMs;
+			pending2104Mask = 0;
+			pending2104CutoffMs = 0L;
+			pending2104Task = null;
+		}
+		if (mask == 0)
+			return;
+		// Never nest resub2104Lock and mktDataSubLock.
+		resubscribeTopByScope(mask, cutoffMs);
+	}
+
+	private void resubscribeTopByScope(int mask, long cutoffMs) {
+		List<TopMktDataHandler> topTargets = new ArrayList<>();
+		List<OptionTopMktDataHandler> optionTargets = new ArrayList<>();
+		synchronized (mktDataSubLock) {
+			if (!isConnected() || _apiController == null)
+				return;
+			for (TopMktDataHandler h : _topTasks.values()) {
+				IBContract contract = h.contract();
+				String jobKey = contract.exchange() + ":" + contract.pair();
+				Set<String> hosts = _topShareHost.get(jobKey);
+				if (h.subscribedAtMs() <= cutoffMs && matchesTop(contract, h.marketRegion(), mask)
+						&& hosts != null && !hosts.isEmpty())
+					topTargets.add(h);
+			}
+			for (OptionTopMktDataHandler h : _optionTopTasks.values()) {
+				IBContract contract = h.contract();
+				String jobKey = contract.exchange() + ":" + contract.pair();
+				Set<String> hosts = _topShareHost.get(jobKey);
+				if (h.subscribedAtMs() <= cutoffMs && matchesOptionTop(contract, h.marketRegion(), mask)
+						&& hosts != null && !hosts.isEmpty())
+					optionTargets.add(h);
+			}
+			if (topTargets.isEmpty() && optionTargets.isEmpty())
+				return;
+			ensureDelayedMarketDataType(true);
+		}
+		int remaining = topTargets.size() + optionTargets.size();
+		if (!topTargets.isEmpty()) {
+			info("Re-subscribe top data opened before 2104 OK");
+			for (TopMktDataHandler h : topTargets) {
+				remaining--;
+				if (!isConnected() || _apiController == null)
+					return;
+				if (resubscribeOneTop(h) && remaining > 0)
+					sleep(RESUB_PACING_MS);
+			}
+		}
+		if (!optionTargets.isEmpty()) {
+			info("Re-subscribe option top data opened before 2104 OK");
+			for (OptionTopMktDataHandler h : optionTargets) {
+				remaining--;
+				if (!isConnected() || _apiController == null)
+					return;
+				if (resubscribeOneOptionTop(h) && remaining > 0)
+					sleep(RESUB_PACING_MS);
+			}
 		}
 	}
 
@@ -1159,31 +1521,27 @@ public class GatewayController extends BaseIBController {
 			break;
 		case 317: // Market depth data has been RESET. Please empty deep book contents before
 					// applying any new entries.
-			log("Market depth reset, re-subscribe market data only.");
-			restartMarketData();
+			log("Market depth reset, re-subscribe depth data only.");
+			resubscribeDepthOnly();
+			break;
+		case 1102: // Connectivity between IB and TWS has been restored- data maintained.
+			super.message(id, errorTime, errorCode, errorMsg, advancedOrderRejectJson);
+			synchronized (mktDataSubLock) {
+				ensureDelayedMarketDataType(true);
+			}
 			break;
 		case 2103: // Market data farm connection is broken
-			log("Market data farm broken, re-subscribe market data only.");
-			restartMarketData();
-			if (isUsoptFarm(errorCode, errorMsg))
-				usoptDown = true;
+			super.message(id, errorTime, errorCode, errorMsg, advancedOrderRejectJson);
 			break;
 		case 2104: // Market data farm connection is OK
 			super.message(id, errorTime, errorCode, errorMsg, advancedOrderRejectJson);
-			if (usoptDown && isUsoptFarm(errorCode, errorMsg)) {
-				usoptDown = false;
-				resubscribeOptionTopOpenedBefore(System.currentTimeMillis());
-			}
+			schedule2104Resubscribe(errorMsg, System.currentTimeMillis());
 			break;
 		case 2105: // HMDS data farm connection is broken
-			log("HMDS farm broken, re-subscribe market data only.");
-			restartMarketData();
+			super.message(id, errorTime, errorCode, errorMsg, advancedOrderRejectJson);
 			break;
 		case 2108: // Market data farm connection is inactive but should be available upon demand
-			log("Market data farm inactive, re-subscribe market data only.");
-			restartMarketData();
-			if (isUsoptFarm(errorCode, errorMsg))
-				usoptDown = true;
+			super.message(id, errorTime, errorCode, errorMsg, advancedOrderRejectJson);
 			break;
 		case 2157: // msg:Sec-def data farm connection is broken:secdefhk
 			break;
