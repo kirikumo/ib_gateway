@@ -206,6 +206,18 @@ public class IBOrder {
 		}
 	}
 
+	// EOrderDecoder decodes empty int fields as 0 instead of Integer.MAX_VALUE, which TWS rejects on modify (e.g. code 321).
+	public void sanitizeForModify() {
+		if (order == null) return;
+		if (order.orderType() != OrderType.VOL) {
+			order.volatilityType(Integer.MAX_VALUE);
+			order.referencePriceType(Integer.MAX_VALUE);
+		}
+		if (order.duration() == 0) {
+			order.duration(Integer.MAX_VALUE);
+		}
+	}
+
 	public int orderId() { return order.orderId(); }
 	public long permId() { return order.permId(); }
 	public String account() { return order.account(); }
@@ -387,12 +399,14 @@ public class IBOrder {
 		else
 			j.put("avg_price", avgFillPrice);
 		long execQty = 0;
-		if (order.filledQuantity().longValue() != Long.MAX_VALUE) {
+		if (Decimal.isValid(order.filledQuantity()) && order.filledQuantity().longValue() != Long.MAX_VALUE) {
 			execQty = order.filledQuantity().longValue();
 		}
 		j.put("executed_qty", execQty);
 		j.put("remained_qty", order.totalQuantity().longValue()-execQty);
-		j.put("status", extStatus == null ? orderState.status().toString() : extStatus);
+		String statusStr = extStatus != null ? extStatus
+				: (orderState != null && orderState.status() != null ? orderState.status().toString() : "Unknown");
+		j.put("status", statusStr);
 		// created time missing, default 2000-01-01 00:00:00
 		// suggest using orderRef to store client_oid+timestamp when created.
 		j.put("t", 946656000000l);
@@ -402,7 +416,7 @@ public class IBOrder {
 		j.put("tif", order.tif());
 		j.put("whatIf", order.whatIf());
 		j.put("secType", contract.secType());
-		if (orderState.commissionAndFees() == Double.MAX_VALUE) {
+		if (orderState == null || orderState.commissionAndFees() == Double.MAX_VALUE) {
 			j.put("commission", 0);
 		}
 		else

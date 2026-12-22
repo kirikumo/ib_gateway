@@ -50,6 +50,8 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
 	private final GatewayController _ibController;
 	public final String _twsName;
 	protected OrderCache _allOrders = new OrderCache();
+	// Tracks locally placed orders before IB sends the first openOrder/orderStatus so CANCEL_ORDER can still cancel them.
+	private final ConcurrentHashMap<String, IBOrder> _pendingSubmittedByOMSId = new ConcurrentHashMap<>();
 	protected static ConcurrentHashMap<String, String> KNOWN_EXCHANGES = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, JSONObject> result = new ConcurrentHashMap<>();
 	private static final int MAX_TRADE_RESULT_SIZE = 10000;
@@ -97,7 +99,23 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
 	public IBOrder orderByOMSId(String id) {
 		return _allOrders.byOMSId(id);
 	}
-	
+
+	public void registerSubmittedOrder(IBOrder o) {
+		if (o == null || o.orderId() == 0) return;
+		String omsId = o.omsClientOID();
+		if (omsId == null) return;
+		// Double-check against _allOrders in case IB already confirmed the order on the inbound thread.
+		if (_allOrders.byOMSId(omsId) == null) {
+			_pendingSubmittedByOMSId.put(omsId, o);
+			if (_allOrders.byOMSId(omsId) != null)
+				_pendingSubmittedByOMSId.remove(omsId, o);
+		}
+	}
+
+	public IBOrder pendingOrderByOMSId(String id) {
+		return id == null ? null : _pendingSubmittedByOMSId.get(id);
+	}
+
 	public void writeToCacheAndOMS(IBOrder o) {
 		String ex = omsExchange(o.contract);
 		if (ex != null && KNOWN_EXCHANGES.containsKey(ex) == false) { // New exchange order received, mark its OMS status.
@@ -109,6 +127,8 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
 			}
 		}
 		_allOrders.recOrder(o);
+		String clientOid = o.omsClientOID();
+		if (clientOid != null) _pendingSubmittedByOMSId.remove(clientOid);
 		if (!_omsInit) {
 			warn("_omsInit is false, don't hurry to write until _omsInit");
 			return;
@@ -561,6 +581,7 @@ public class AllOrderHandler implements ILiveOrderHandler,ICompletedOrdersHandle
 		_recvCompletedOrder.clear();
 //		_deadOrders = new OrderCache();
 		_allOrders = new OrderCache();
+		_pendingSubmittedByOMSId.clear();
 		pendingComm.clear();
 		_execRequested = false;
 		if (rmFeed != null) rmFeed.beginReconnect();

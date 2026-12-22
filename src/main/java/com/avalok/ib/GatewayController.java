@@ -173,13 +173,17 @@ public class GatewayController extends BaseIBController {
 				String key = reqData.key;
 				String hostName = reqData.hostName;
 
-				if (subDataDepthKeyMap.containsKey(key)) {
+				SubData depthData = subDataDepthKeyMap.get(key);
+				if (depthData != null && depthData.apiId == id) {
+					depthData.state = SubState.ERROR;
 					cacheSubKey(CACHE_SUB_DEPTH_KEY, key, ErrorFlag);
 					if (hostName != null && _depthShareHost.containsKey(key) && _depthShareHost.get(key).contains(hostName)) {
 						_depthShareHost.get(key).remove(hostName);
 					}
 				}
-				if (subDataTopKeyMap.containsKey(key)) {
+				SubData topData = subDataTopKeyMap.get(key);
+				if (topData != null && topData.apiId == id) {
+					topData.state = SubState.ERROR;
 					cacheSubKey(CACHE_SUB_TOP_KEY, key, ErrorFlag);
 					if (hostName != null && _topShareHost.containsKey(key) && _topShareHost.get(key).contains(hostName)) {
 						_topShareHost.get(key).remove(hostName);
@@ -253,6 +257,14 @@ public class GatewayController extends BaseIBController {
 		synchronized (mktDataSubLock) {
 			if (!isRealConnected()) return 0;
 			shareHostSet(_depthShareHost, jobKey).add(hostName);
+
+			// Reuse active stream so concurrent subscribers do not cancel and reopen TWS requests mid-negotiation.
+			SubData existing = subDataDepthKeyMap.get(jobKey);
+			if (_depthTasks.containsKey(jobKey) && existing != null && existing.state == SubState.SUCCESS) {
+				cacheSubKey(CACHE_SUB_DEPTH_KEY, jobKey, "1");
+				log("Reuse active depth data subscription for " + jobKey + ", reqId " + existing.apiId);
+				return existing.apiId;
+			}
 
 			ensureDelayedMarketDataType(false);
 			unsubscribeDepthData(contract);
@@ -486,6 +498,16 @@ public class GatewayController extends BaseIBController {
 		synchronized (mktDataSubLock) {
 			if (!isRealConnected()) return 0;
 			shareHostSet(_topShareHost, jobKey).add(hostName);
+
+			// Reuse active stream so concurrent subscribers do not cancel and reopen TWS requests mid-negotiation.
+			boolean isOptType = contract.secType() == SecType.OPT || contract.secType() == SecType.FOP;
+			boolean hasActiveTask = isOptType ? _optionTopTasks.containsKey(jobKey) : _topTasks.containsKey(jobKey);
+			SubData existing = subDataTopKeyMap.get(jobKey);
+			if (hasActiveTask && existing != null && existing.state == SubState.SUCCESS) {
+				cacheSubKey(CACHE_SUB_TOP_KEY, jobKey, "1");
+				log("Reuse active top data subscription for " + jobKey + ", reqId " + existing.apiId);
+				return existing.apiId;
+			}
 
 			ensureDelayedMarketDataType(false);
 			unsubscribeTopData(contract);
@@ -1001,11 +1023,18 @@ public class GatewayController extends BaseIBController {
 		}
 		_apiController.placeOrModifyOrder(order.contract, order.order,
 				new SingleOrderHandler(this, orderCacheHandler, order));
+		if (order.toBePlaced && order.orderId() != 0)
+			orderCacheHandler.registerSubmittedOrder(order);
 		return _apiController.lastReqId();
 	}
 
 	protected int cancelOrder(String omsId) {
+		boolean isPending = false;
 		IBOrder order = orderCacheHandler.orderByOMSId(omsId);
+		if (order == null) {
+			order = orderCacheHandler.pendingOrderByOMSId(omsId);
+			isPending = order != null;
+		}
 		if (order == null) {
 			err("Abort order cancelling, no order by oms id " + omsId);
 			return 0;
@@ -1015,11 +1044,10 @@ public class GatewayController extends BaseIBController {
 			refreshLiveOrders();
 			return 0;
 		}
-		log("Find order by oms id " + omsId + " cancel " + order.orderId() + "\n" + order.toString());
+		log("Find order by oms id " + omsId + (isPending ? " (pending)" : "") + " cancel " + order.orderId() + "\n" + order.toString());
 
-//		SingleOrderHandler is implements IOrderCancelHandler
-// 		use SingleOrderHandler to cancelOrder
-		_apiController.cancelOrder(order.orderId(), new SingleOrderHandler(this, orderCacheHandler, order));
+		// Pending orders already have SingleOrderHandler in ApiController.m_orderHandlers; pass null to avoid duplicate error callbacks.
+		_apiController.cancelOrder(order.orderId(), isPending ? null : new SingleOrderHandler(this, orderCacheHandler, order));
 		return _apiController.lastReqId();
 	}
 
@@ -1044,6 +1072,7 @@ public class GatewayController extends BaseIBController {
 		}
 
 		ibOrder.setParams(changeInfo);
+		ibOrder.sanitizeForModify();
 		placeOrder(ibOrder);
 
 		return _apiController.lastReqId();
