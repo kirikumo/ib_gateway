@@ -2,17 +2,20 @@ package com.avalok.ib.handler;
 
 import static com.bitex.util.DebugUtil.*;
 
+import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import com.avalok.ib.GatewayController;
 import com.avalok.ib.IBContract;
+import com.avalok.ib.controller.IBApiController;
 import com.bitex.util.Redis;
 import com.ib.client.*;
 import com.ib.client.Types.SecType;
@@ -328,17 +331,91 @@ public class ContractDetailsHandler implements IContractDetailsHandler {
 		return j;
 	}
 
-	public void setexDetailList(List<ContractDetails> list, Long id) {
-		JSONArray array = new JSONArray();
-		for (ContractDetails detail: list) {
-			array.add( detailToJSONObject(detail));
+	public interface ContractDetailsDispatcher {
+		int request(IBContract contract, IBApiController.TrackedContractDetailsCallback callback);
+	}
+
+	public static String contractQueryKey(IBContract ibc) {
+		return String.join("|",
+				String.valueOf(ibc.conid()),
+				normKeyPart(ibc.symbol()),
+				ibc.secType() == null ? "" : ibc.secType().name(),
+				normKeyPart(ibc.lastTradeDateOrContractMonth()),
+				normStrikeKeyPart(ibc.strike()),
+				ibc.right() == null ? "" : ibc.right().name(),
+				normKeyPart(ibc.multiplier()),
+				normKeyPart(ibc.exchange()),
+				normKeyPart(ibc.primaryExch()),
+				normKeyPart(ibc.currency()),
+				normKeyPart(ibc.localSymbol()),
+				normKeyPart(ibc.tradingClass()));
+	}
+
+	private static String normKeyPart(String s) {
+		return s == null ? "" : s.trim();
+	}
+
+	private static String normStrikeKeyPart(double strike) {
+		if (strike == 0 || strike == Double.MAX_VALUE || Double.isNaN(strike) || Double.isInfinite(strike)) {
+			return "";
 		}
-		//			JSONArray jsonArray = new JSONArray();
-		//			jsonArray.add(details);
-		//			log(jsonArray.toString());
+		return BigDecimal.valueOf(strike).stripTrailingZeros().toPlainString();
+	}
+
+	public static int executeContractListQuery(JSONObject contractWithLimitInfo, long reqId, boolean connected,
+			RedisQueryCoordinator coordinator, ContractDetailsDispatcher dispatcher,
+			Consumer<List<ContractDetails>> onFreshDetails) throws Exception {
+		IBContract ibc;
+		try {
+			if (contractWithLimitInfo == null) {
+				throw new IllegalArgumentException("FIND_CONTRACTS_TO_REDIS missing contract");
+			}
+			ibc = new IBContract(contractWithLimitInfo);
+		} catch (Exception e) {
+			coordinator.writeEmpty(reqId);
+			throw e;
+		}
+		if (!connected) {
+			coordinator.writeEmpty(reqId);
+			throw new IllegalStateException("IB gateway is not connected");
+		}
+		String queryKey = contractQueryKey(ibc);
+		return coordinator.submit(queryKey, reqId, completion -> {
+			int apiReqId = dispatcher.request(ibc, (list, success) -> {
+				boolean cacheable = success && list != null && !list.isEmpty();
+				String payload = success
+						? instance.detailListToJsonString(list)
+						: RedisQueryCoordinator.EMPTY_ARRAY_JSON;
+				completion.complete(payload, cacheable);
+				if (cacheable && onFreshDetails != null) {
+					onFreshDetails.accept(list);
+				}
+			});
+			if (apiReqId < 0) {
+				throw new IllegalStateException("IB gateway is not connected");
+			}
+			return apiReqId;
+		});
+	}
+
+	public String detailListToJsonString(List<ContractDetails> list) {
+		JSONArray array = new JSONArray();
+		if (list != null) {
+			for (ContractDetails detail : list) {
+				array.add(detailToJSONObject(detail));
+			}
+		}
+		return JSON.toJSONString(array);
+	}
+
+	public static void writeDetailListJson(long id, String jsonArray) {
 		String key = "IBGateway:ReqIdContract:" + id;
 		log("Redis -> " + key);
-		Redis.setex(key, 300, JSON.toJSONString(array));
+		Redis.setex(key, 300, jsonArray);
+	}
+
+	public void setexDetailList(List<ContractDetails> list, Long id) {
+		writeDetailListJson(id, detailListToJsonString(list));
 	}
 
 	/** Raw IB size. Null when missing or invalid, so longValue does not turn a fraction into 0. */

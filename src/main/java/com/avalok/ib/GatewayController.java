@@ -46,6 +46,10 @@ public class GatewayController extends BaseIBController {
 	private final RmOrderFeed rmOrderFeed;
 	private final RmConnectionPulse rmPulse;
 	private final RmAccountCycle rmAccountCycle;
+	private final RedisQueryCoordinator contractQueryCoordinator =
+			new RedisQueryCoordinator(ContractDetailsHandler::writeDetailListJson);
+	private final RedisQueryCoordinator secDefOptParamsCoordinator =
+			new RedisQueryCoordinator(SecDefOptParamsHandler::writeResult);
 
 	public GatewayController() {
 		rmStore = new RedisRmStore();
@@ -63,6 +67,7 @@ public class GatewayController extends BaseIBController {
 
 		Runtime.getRuntime().addShutdownHook(new Thread() {
 			public void run() {
+				failPendingQueries();
 				orderCacheHandler.teardownOMS("Shutting down");
 //				teardownListenOrder();
 			}
@@ -1100,10 +1105,38 @@ public class GatewayController extends BaseIBController {
 		return _apiController.lastReqId();
 	}
 
-	public int queryContractListToRedis(JSONObject contractWithLimitInfo, Long id) {
-		IBContract ibc = new IBContract(contractWithLimitInfo);
-		_apiController.reqContractDetailsToRedis(ibc, ContractDetailsHandler.instance, id);
-		return _apiController.lastReqId();
+	private boolean isQueryApiReady() {
+		return isConnected() && _apiController != null && _apiController.isClientConnected();
+	}
+
+	private void failPendingQueries() {
+		IBApiController ctrl = _apiController;
+		if (ctrl != null) {
+			ctrl.failAllPendingQueries();
+		}
+		contractQueryCoordinator.failAllInFlight();
+		secDefOptParamsCoordinator.failAllInFlight();
+	}
+
+	public int queryContractListToRedis(JSONObject contractWithLimitInfo, Long id) throws Exception {
+		return ContractDetailsHandler.executeContractListQuery(
+				contractWithLimitInfo,
+				id,
+				isQueryApiReady(),
+				contractQueryCoordinator,
+				(ibc, cb) -> _apiController.reqTrackedContractDetails(ibc, cb),
+				ContractDetailsHandler.instance::contractDetails);
+	}
+
+	public int querySecDefOptParamsToRedis(JSONObject cmdJson, Long id) throws Exception {
+		return SecDefOptParamsHandler.executeQuery(
+				cmdJson,
+				id,
+				isQueryApiReady(),
+				secDefOptParamsCoordinator,
+				(spec, cb) -> _apiController.reqSecDefOptParams(
+						spec.underlyingSymbol, spec.futFopExchange,
+						spec.underlyingSecType, spec.underlyingConId, cb));
 	}
 
 	////////////////////////////////////////////////////////////////
@@ -1346,6 +1379,7 @@ public class GatewayController extends BaseIBController {
 	@Override
 	protected void _postDisconnected() {
 		log("_postDisconnected");
+		failPendingQueries();
 		accountSummaryActive = false;
 		orderCacheHandler.teardownOMS("_postDisconnected()");
 		orderCacheHandler.resetStatus();
@@ -1405,6 +1439,8 @@ public class GatewayController extends BaseIBController {
 				// 	apiReqId = snapshotData(new IBContract(j.getJSONObject("contract")));
 				// 	break;
 				case "RESET":
+					contractQueryCoordinator.clearCache();
+					secDefOptParamsCoordinator.clearCache();
 					_postConnected();
 					break;
 				case "FIND_CONTRACTS":
@@ -1412,6 +1448,9 @@ public class GatewayController extends BaseIBController {
 					break;
 				case "FIND_CONTRACTS_TO_REDIS":
 					apiReqId = queryContractListToRedis(j.getJSONObject("contract"), id);
+					break;
+				case "FIND_SEC_DEF_OPT_PARAMS":
+					apiReqId = querySecDefOptParamsToRedis(j, id);
 					break;
 				case "PLACE_ORDER":
 					apiReqId = placeOrder(new IBOrder(j.getJSONObject("iborder")));

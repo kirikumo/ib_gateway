@@ -5,6 +5,8 @@ import static com.bitex.util.DebugUtil.*;
 import java.lang.reflect.Field;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import com.avalok.ib.IBContract;
@@ -38,9 +40,27 @@ import com.ib.client.OrderCancel;
  * A warpper of ApiController for rate control and other proxy.
  */
 public class IBApiController {
-	private ApiController _api;
+	public interface TrackedContractDetailsCallback {
+		void onComplete(List<ContractDetails> list, boolean success);
+	}
+
+	public interface TrackedSecDefOptParamsCallback {
+		void onParam(String exchange, int underlyingConId, String tradingClass,
+				String multiplier, Set<String> expirations, Set<Double> strikes);
+		void onEnd(boolean success);
+	}
+
+	private ResilientApiController _api;
 	public IBApiController(IConnectionHandler handler, ILogger inLogger, ILogger outLogger) {
 		_api = new ResilientApiController(handler, inLogger, outLogger);
+	}
+
+	public boolean isClientConnected() {
+		return _api.isClientConnected();
+	}
+
+	public void failAllPendingQueries() {
+		_api.failAllPendingQueries();
 	}
 
 	/** The connect thread builds a new controller. The listener is static so non-enum statuses are still delivered. */
@@ -269,13 +289,27 @@ public class IBApiController {
 		recordOperationHistory("reqContractDetails");
 		_api.reqContractDetails(contract, processor);
 	}
-	public void reqContractDetailsToRedis(Contract contract, final ContractDetailsHandler processor, Long id) {
+	public int reqTrackedContractDetails(Contract contract, TrackedContractDetailsCallback callback) {
 		twsAPIRateControl();
 		recordOperationHistory("reqContractDetailsToRedis");
-		_api.reqContractDetails(contract, list -> {
+		return _api.reqTrackedContractDetails(contract, callback);
+	}
+	public int reqSecDefOptParams(String underlyingSymbol, String futFopExchange,
+			String underlyingSecType, int underlyingConId, TrackedSecDefOptParamsCallback callback) {
+		twsAPIRateControl();
+		recordOperationHistory("reqSecDefOptParams:" + underlyingSymbol + ":" + underlyingSecType + ":" + underlyingConId);
+		return _api.reqTrackedSecDefOptParams(underlyingSymbol, futFopExchange, underlyingSecType, underlyingConId, callback);
+	}
+	public void reqContractDetailsToRedis(Contract contract, final ContractDetailsHandler processor, Long id) {
+		int reqId = reqTrackedContractDetails(contract, (list, success) -> {
 			processor.setexDetailList(list, id);
-			processor.contractDetails(list);
+			if (success && !list.isEmpty()) {
+				processor.contractDetails(list);
+			}
 		});
+		if (reqId < 0) {
+			processor.setexDetailList(java.util.Collections.emptyList(), id);
+		}
 	}
 	public void reqAccountSummary(String group, AccountSummaryTag[] tags, ApiController.IAccountSummaryHandler handler) {
 		twsAPIRateControl();

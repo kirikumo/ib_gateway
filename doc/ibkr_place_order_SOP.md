@@ -525,7 +525,7 @@ GET IBGateway:MarketRule:2266
 
 內容例：`[{"low_edge":0,"price_increment":0.001}, ...]`。找到 `price >= low_edge` 的最高檔，限價必須對齊 `price_increment`。
 
-一次拿回所有匹配（TTL 300 秒）：
+一次拿回所有匹配（TTL 300 秒；相同查詢條件有 10 分鐘記憶體快取與併發去重，僅快取正常完成的非空結果；命中快取時 ACK `ibApiId=0`；未連線、缺 `contract`、TWS 報錯或查詢在途斷線／關機皆會立即寫入 `"[]"`）：
 
 ```json
 {"id": 12, "cmd": "FIND_CONTRACTS_TO_REDIS", "contract": {"symbol":"5","secType":"STK","exchange":"SEHK","currency":"HKD"}}
@@ -536,6 +536,32 @@ GET IBGateway:ReqIdContract:12
 ```
 
 內容是合約陣列的 JSON 字串。
+
+#### 兩段式期權參數查詢 `FIND_SEC_DEF_OPT_PARAMS`
+
+查 `OPT`／`FOP` 未知到期日時，請避免直接對 `FIND_CONTRACTS_TO_REDIS` 發送未帶 `lastTradeDateOrContractMonth` 的模糊查詢（會觸發 IBKR 60 秒節流）。請改走兩段式：
+
+1. 先以 `FIND_CONTRACTS_TO_REDIS` 查底層標的（`STK`／`IND`／`FUT`）拿到 `conid`。
+2. 送 `FIND_SEC_DEF_OPT_PARAMS` 取得所有可用到期日與行使價（TTL 300 秒，具 10 分鐘非空快取與併發去重；參數不合法、未連線、TWS 報錯或斷線／關機皆立即寫入 `"[]"`）：
+
+```json
+{"id": 14, "cmd": "FIND_SEC_DEF_OPT_PARAMS", "underlyingSymbol": "AAPL", "underlyingSecType": "STK", "underlyingConId": 265598, "futFopExchange": ""}
+```
+
+- `underlyingSecType` 僅支援底層類型 `"STK"`、`"IND"`、`"FUT"`（查 `FOP` 時填 `"FUT"`）。
+- `futFopExchange`：查 `STK`/`IND` 留空 `""` 或省略；查 `FUT` 可填期貨交易所（如 `"CME"`）或留空。
+
+```
+GET IBGateway:ReqIdSecDefOptParams:14
+```
+
+內容例（`expirations` 依 `YYYYMMDD` 升冪、`strikes` 依數值升冪、`multiplier` 去除多餘小數尾零，完整保留多 `tradingClass` 如 `SPX`/`SPXW`）：
+
+```json
+[{"exchange":"SMART","underlyingConId":265598,"tradingClass":"AAPL","multiplier":"100","expirations":["20261224","20270115"],"strikes":[100.0,105.0]}]
+```
+
+3. 選定具體 `YYYYMMDD` 後，再以 `FIND_CONTRACTS_TO_REDIS`（帶齊 `exchange`、`currency`、`lastTradeDateOrContractMonth`、`right`、`strike`、`_fullDetailed: true`）取完整合約詳情。
 
 ### 9.3 刷新今日訂單 `REFRESH_TODAY_ORDERS`
 
@@ -653,7 +679,8 @@ GET IBGateway:DUQ453140:balance
 | `CANCEL_ALL` | 無 | ACK；各單終態在 OMS |
 | `ACCOUNT_LIST` | 無 | ACK `res`（JSON 字串陣列） |
 | `FIND_CONTRACTS` | `contract` | `IBGateway:Contract:{exchange}:{secType}:{pair}` |
-| `FIND_CONTRACTS_TO_REDIS` | `contract` | `IBGateway:ReqIdContract:{id}`（TTL 300 秒） |
+| `FIND_CONTRACTS_TO_REDIS` | `contract` | `IBGateway:ReqIdContract:{id}`（TTL 300 秒；10 分鐘非空快取與去重；失敗／斷線補寫 `"[]"`） |
+| `FIND_SEC_DEF_OPT_PARAMS` | `underlyingSymbol`、`underlyingSecType`（`STK`/`IND`/`FUT`）、`underlyingConId`、選填 `futFopExchange` | `IBGateway:ReqIdSecDefOptParams:{id}`（TTL 300 秒；10 分鐘非空快取與去重；失敗／斷線補寫 `"[]"`） |
 | `REQ_EXECUTIONS` | 無 | `TradeReport:{account}` |
 | `REFRESH_TODAY_ORDERS` | 無 | 之後再讀 OMS |
 | `FIND_ACCOUNT_SUMMARY` | 無 | `IBGateway:Summary:{account}`（連線後已自動訂閱；已訂閱時略過重送並回 ACK） |
