@@ -9,6 +9,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.avalok.ib.handler.ContractDetailsHandler;
 
 import java.lang.reflect.Array;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -283,6 +284,23 @@ public class IBContract extends Contract {
 			j.put("comboLegs", arr);
 		}
 		return j;
+	}
+
+	// IB protobuf decodes multiplier as double (e.g. "100.0"); strip trailing zeros so pair/JSON keys match RmPair.
+	@Override
+	public void multiplier(String v) {
+		super.multiplier(normalizeMultiplier(v));
+	}
+
+	public static String normalizeMultiplier(String raw) {
+		if (raw == null) return null;
+		String t = raw.trim();
+		if (t.isEmpty()) return t;
+		try {
+			return new BigDecimal(t).stripTrailingZeros().toPlainString();
+		} catch (NumberFormatException e) {
+			return t;
+		}
 	}
 
 	private boolean multiplierIsOne() {

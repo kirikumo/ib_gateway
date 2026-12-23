@@ -1,7 +1,6 @@
 package com.avalok.ib.rm;
 
 import java.math.BigDecimal;
-import java.util.Locale;
 
 import com.ib.client.Contract;
 import com.ib.client.Types.Right;
@@ -50,9 +49,9 @@ public final class RmPair {
 			String date = ymd(c.lastTradeDate());
 			String mult = multiplierToken(c.multiplier());
 			String right = rightCode(c.right());
-			if (date == null || mult == null || right == null || c.conid() == 0
+			String strike = strikeToken(c.strike());
+			if (date == null || mult == null || right == null || strike == null || c.conid() == 0
 					|| empty(c.currency()) || empty(c.symbol())) return null;
-			String strike = String.format(Locale.US, "%.1f", c.strike());
 			return c.currency() + "-" + c.symbol() + "@" + date + "@" + mult + right + strike + "@" + c.conid();
 		}
 		case "BOND":
@@ -103,6 +102,14 @@ public final class RmPair {
 		} catch (NumberFormatException e) {
 			return null;
 		}
+	}
+
+	// Keep at least one decimal place (150 -> "150.0") without rounding away finer decimals (100.25 -> "100.25").
+	public static String strikeToken(double strike) {
+		if (!Double.isFinite(strike)) return null;
+		BigDecimal bd = BigDecimal.valueOf(strike).stripTrailingZeros();
+		if (bd.scale() < 1) bd = bd.setScale(1);
+		return bd.toPlainString();
 	}
 
 	public static boolean usablePrice(double v) {

@@ -176,7 +176,7 @@
 | `OPT`、`FOP` | `{currency}-{symbol}@{yyyyMMdd}@{multiplier}{C或P}{strike}@{conId}` | `USD-AAPL@20260320@100C150.0@12345678` |
 | `BOND` | `{tradingClass}-{conId}` | `IBOND-498975542` |
 
-`yyyyMMdd` 是 `lastTradeDate`，不是到期日 `realExpirationDate`。還沒有 8 碼時，期貨與期權的 `pair` 寫 `null`。`strike` 固定一位小數。`C` 是 Call，`P` 是 Put。期貨與期權的 `@乘數` 一定要寫，即使乘數是 `1`。股票與 `CASH` 的 pair 不用主上市地。
+`yyyyMMdd` 是 `lastTradeDate`，不是到期日 `realExpirationDate`。還沒有 8 碼時，期貨與期權的 `pair` 寫 `null`。`strike` 至少一位小數且保留有效小數位（去除多餘尾零、不四捨五入，如 `150.0`、`100.25`）。`C` 是 Call，`P` 是 Put。期貨與期權的 `@乘數` 一定要寫，即使乘數是 `1`。股票與 `CASH` 的 pair 不用主上市地。
 
 ## 餘額（慢速快照）
 
