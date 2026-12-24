@@ -83,6 +83,10 @@ public final class RmOrderFeed {
 		if (ref == null || RmOrderBuilder.mapStatus(ibStatus) == null) return;
 		Live live = lives.computeIfAbsent(ref, k -> new Live());
 		live.contract = refresh(live.contract, contract);
+		// Apply cached contractDetails when the 24h cache skipped re-querying on order placement.
+		Contract known = live.contract == null || live.contract.conid() == 0
+				? null : detailByConId.get(live.contract.conid());
+		if (known != null) applyDetails(live.contract, known);
 		live.order = order;
 		live.ibStatus = ibStatus;
 		live.filled = filled;
@@ -308,7 +312,9 @@ public final class RmOrderFeed {
 			dest.exchange(src.exchange());
 		if (RmPair.usableExchange(src.primaryExch()) != null) dest.primaryExch(src.primaryExch());
 		if (notEmpty(src.tradingClass())) dest.tradingClass(src.tradingClass());
-		if (RmPair.ymd(src.lastTradeDate()) != null) dest.lastTradeDate(src.lastTradeDate());
+		String ymd = RmPair.contractYmd(src);
+		if (ymd != null && (RmPair.ymd(src.lastTradeDate()) != null || RmPair.ymd(dest.lastTradeDate()) == null))
+			dest.lastTradeDate(ymd);
 		if (src.strike() != 0d) dest.strike(src.strike());
 		if (src.right() != null && src.right() != Right.None) dest.right(src.right());
 	}

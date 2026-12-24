@@ -116,7 +116,7 @@
 | `multiplier` | 數字或 `null` | 與 pair 裡的乘數相同。股票沒給就寫 `1`。其他類型沒給就寫 `null`。美股期權查到後是 `100` |
 | `comboLegs` | 陣列，單腿省略 | 見下方。沒有腿的單不要這個欄位 |
 
-明細未齊也寫、也推。股票與 `CASH` 的 `pair` 能組成 `{currency}-{symbol}` 就寫，例如 `HKD-700`，不用等主上市地。主上市地還沒到，或目前只是 `SMART`，`exchange` 寫 `null`。期貨、期權的最後交易日還不是 8 碼 `lastTradeDate` 時，`pair` 寫 `null`。日期用 `lastTradeDate`，不用到期日 `realExpirationDate`。補齊後同一個 `orderRef` 再推一筆，`updateTimeMs` 更大。`open` 的 field 始終是 `orderRef`。委託不抄進持倉。持倉來自這一輪帳戶快照；部位已經在 IB 持倉裡的，仍按持倉 key 寫入。
+明細未齊也寫、也推。股票與 `CASH` 的 `pair` 能組成 `{currency}-{symbol}` 就寫，例如 `HKD-700`，不用等主上市地。主上市地還沒到，或目前只是 `SMART`，`exchange` 寫 `null`。期貨、期權的最後交易日還沒有 8 碼日期時（先看 `lastTradeDate`，缺失時可退回 8 碼的 `lastTradeDateOrContractMonth`；6 碼合約月不算），`pair` 寫 `null`。日期不用到期日 `realExpirationDate`。補齊後同一個 `orderRef` 再推一筆，`updateTimeMs` 更大。`open` 的 field 始終是 `orderRef`。委託不抄進持倉。持倉來自這一輪帳戶快照；部位已經在 IB 持倉裡的，仍按持倉 key 寫入。
 
 佣金常常晚於 `Filled`。終態那一拍 `commission` 可以是 `0`。之後同一 `orderRef` 可以再推一筆：人已不在 `open`，`commission` 改為合計，`updateTimeMs` 更大。沒有後續回報就維持 `0`。
 
@@ -176,7 +176,7 @@
 | `OPT`、`FOP` | `{currency}-{symbol}@{yyyyMMdd}@{multiplier}{C或P}{strike}@{conId}` | `USD-AAPL@20260320@100C150.0@12345678` |
 | `BOND` | `{tradingClass}-{conId}` | `IBOND-498975542` |
 
-`yyyyMMdd` 是 `lastTradeDate`，不是到期日 `realExpirationDate`。還沒有 8 碼時，期貨與期權的 `pair` 寫 `null`。`strike` 至少一位小數且保留有效小數位（去除多餘尾零、不四捨五入，如 `150.0`、`100.25`）。`C` 是 Call，`P` 是 Put。期貨與期權的 `@乘數` 一定要寫，即使乘數是 `1`。股票與 `CASH` 的 pair 不用主上市地。
+`yyyyMMdd` 優先取 `lastTradeDate`，缺失時採用 8 碼 `lastTradeDateOrContractMonth`（不採用 6 碼合約月，也不是到期日 `realExpirationDate`）。還沒有 8 碼時，期貨與期權的 `pair` 寫 `null`。`strike` 至少一位小數且保留有效小數位（去除多餘尾零、不四捨五入，如 `150.0`、`100.25`）。`C` 是 Call，`P` 是 Put。期貨與期權的 `@乘數` 一定要寫，即使乘數是 `1`。股票與 `CASH` 的 pair 不用主上市地。
 
 ## 餘額（慢速快照）
 

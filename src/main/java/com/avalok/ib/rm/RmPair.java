@@ -30,6 +30,30 @@ public final class RmPair {
 		return null;
 	}
 
+	/**
+	 * 8-digit last trade date for a contract. updatePortfolio and openOrder only
+	 * populate lastTradeDateOrContractMonth; 6-digit contract months remain rejected.
+	 */
+	public static String contractYmd(Contract c) {
+		if (c == null) return null;
+		String date = ymd(c.lastTradeDate());
+		if (date != null) return date;
+		return ymd(leadingDateToken(c.lastTradeDateOrContractMonth()));
+	}
+
+	private static String leadingDateToken(String raw) {
+		if (raw == null) return null;
+		String t = raw.trim();
+		if (t.isEmpty()) return null;
+		int end = 0;
+		while (end < t.length()) {
+			char ch = t.charAt(end);
+			if (ch == '-' || Character.isWhitespace(ch)) break;
+			end++;
+		}
+		return t.substring(0, end);
+	}
+
 	public static String pair(Contract c) {
 		String sec = secType(c);
 		if (sec == null || c == null) return null;
@@ -39,14 +63,14 @@ public final class RmPair {
 			if (empty(c.currency()) || empty(c.symbol())) return null;
 			return c.currency() + "-" + c.symbol();
 		case "FUT": {
-			String date = ymd(c.lastTradeDate());
+			String date = contractYmd(c);
 			String mult = multiplierToken(c.multiplier());
 			if (date == null || mult == null || empty(c.currency()) || empty(c.symbol())) return null;
 			return c.currency() + "-" + c.symbol() + "@" + date + "@" + mult;
 		}
 		case "OPT":
 		case "FOP": {
-			String date = ymd(c.lastTradeDate());
+			String date = contractYmd(c);
 			String mult = multiplierToken(c.multiplier());
 			String right = rightCode(c.right());
 			String strike = strikeToken(c.strike());
